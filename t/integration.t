@@ -57,6 +57,12 @@ sub capture {
     return $raw;
 }
 
+# Capture the pane content preserving ANSI escape sequences.
+sub capture_raw {
+    my $raw = `$tmux capture-pane -e -t $SESSION -p 2>/dev/null`;
+    return $raw;
+}
+
 # Send a key sequence to the running pane.
 sub send_keys {
     my (@keys) = @_;
@@ -184,13 +190,13 @@ subtest 'vertical navigation and scrolling' => sub {
     send_keys('End');
     my $screen_end = capture();
     like($screen_end, qr/Jack/, 'Jack visible after End');
-    like($screen_end, qr/Rows 6-10 of 10/, 'End sets last row at bottom of view');
+    like($screen_end, qr/Rows 7-11 of 11/, 'End sets last row at bottom of view');
 
     send_keys('Home');
     send_keys('G');
     my $screen_g = capture();
     like($screen_g, qr/Jack/, 'Jack visible after G');
-    like($screen_g, qr/Rows 6-10 of 10/, 'G sets last row at bottom of view');
+    like($screen_g, qr/Rows 7-11 of 11/, 'G sets last row at bottom of view');
 
     # Scroll past end of file until last row is top line
     for (1 .. 10) {
@@ -199,35 +205,35 @@ subtest 'vertical navigation and scrolling' => sub {
     my $screen_eof = capture();
     like($screen_eof, qr/Jack/, 'Jack visible at top of view');
     unlike($screen_eof, qr/Iris/, 'Iris not visible when Jack is top line');
-    like($screen_eof, qr/Rows 10-10 of 10/, 'status bar shows Rows 10-10 of 10');
+    like($screen_eof, qr/Rows 11-11 of 11/, 'status bar shows Rows 11-11 of 11');
 
     # Down again stays clamped at max_v
     send_keys('Down');
     my $screen_clamped = capture();
-    like($screen_clamped, qr/Rows 10-10 of 10/, 'remains clamped at max_v after extra Down');
+    like($screen_clamped, qr/Rows 11-11 of 11/, 'remains clamped at max_v after extra Down');
 
     # G returns to bottom position
     send_keys('G');
     my $screen_g_back = capture();
-    like($screen_g_back, qr/Rows 6-10 of 10/, 'G jumps so last line is at bottom of view');
+    like($screen_g_back, qr/Rows 7-11 of 11/, 'G jumps so last line is at bottom of view');
     like($screen_g_back, qr/Frank/, 'Frank visible after G');
     like($screen_g_back, qr/Jack/, 'Jack visible after G');
 
     # Pressing Down from bottom position scrolls past bottom
     send_keys('Down');
     my $screen_down_past = capture();
-    like($screen_down_past, qr/Rows 7-10 of 10/, 'Down after G scrolls past bottom');
+    like($screen_down_past, qr/Rows 8-11 of 11/, 'Down after G scrolls past bottom');
     unlike($screen_down_past, qr/Frank/, 'Frank scrolled off');
 
     # Page down past end of file
     send_keys('Home');
     send_keys('PgDn');
     my $p1 = capture();
-    like($p1, qr/Rows 6-10 of 10/, 'first PgDn reaches bottom of file');
+    like($p1, qr/Rows 7-11 of 11/, 'first PgDn reaches bottom of file');
 
     send_keys('PgDn');
     my $p2 = capture();
-    like($p2, qr/Rows 10-10 of 10/, 'second PgDn pages past end to max_v');
+    like($p2, qr/Rows 11-11 of 11/, 'second PgDn pages past end to max_v');
     like($p2, qr/Jack/, 'Jack visible at top line');
 
     teardown();
@@ -280,13 +286,13 @@ subtest 'page scrolling synonyms and short files' => sub {
         send_keys('j');
     }
     my $short_screen = capture();
-    like($short_screen, qr/Rows 10-10 of 10/, 'short file scrolls until last row is top line');
+    like($short_screen, qr/Rows 11-11 of 11/, 'short file scrolls until last row is top line');
     unlike($short_screen, qr/Alice/, 'Alice scrolled off');
     unlike($short_screen, qr/Iris/, 'Iris scrolled off');
 
     send_keys('G');
     my $short_g = capture();
-    like($short_g, qr/Rows 1-10 of 10/, 'G in short file returns to offset 0');
+    like($short_g, qr/Rows 2-11 of 11/, 'G in short file returns to offset 0');
     like($short_g, qr/Alice/, 'Alice visible again');
 
     teardown();
@@ -326,7 +332,7 @@ subtest 'horizontal navigation and wide viewport' => sub {
     launch(cmd => "$dless -N $fixtures/wide.tsv", width => 80);
     send_keys('Right');
     my $screen_n = capture();
-    like($screen_n, qr/^\s*1\s+/m, 'line number 1 remains frozen on left after horizontal scroll');
+    like($screen_n, qr/^\s*2\s+/m, 'line number 2 remains frozen on left after horizontal scroll');
     like($screen_n, qr/Col offset:\s*10/, 'horizontal scroll offset updated');
     teardown();
 };
@@ -338,23 +344,23 @@ subtest 'display toggles for line numbers and column numbers' => sub {
     # CLI -N flag
     launch(cmd => "$dless -N $fixtures/basic.tsv");
     my $screen_cli_n = capture();
-    like($screen_cli_n, qr/^\s*1\s+Alice/m, 'line number 1 visible next to Alice');
-    like($screen_cli_n, qr/^\s*10\s+Jack/m, 'line number 10 visible next to Jack');
+    like($screen_cli_n, qr/^\s*2\s+Alice/m, 'physical line number 2 visible next to Alice');
+    like($screen_cli_n, qr/^\s*11\s+Jack/m, 'physical line number 11 visible next to Jack');
     teardown();
 
     # Interactive N toggle
     launch(cmd => "$dless $fixtures/basic.tsv");
     my $before_toggle = capture();
-    unlike($before_toggle, qr/^\s*1\s+Alice/m, 'line numbers not shown by default');
+    unlike($before_toggle, qr/^\s*2\s+Alice/m, 'line numbers not shown by default');
 
     send_keys('N');
     my $prompt_n = capture();
     like($prompt_n, qr/Constantly display line numbers/, 'prompt message shown after pressing N');
-    unlike($prompt_n, qr/^\s*1\s+Alice/m, 'line numbers not shown until Enter is pressed');
+    unlike($prompt_n, qr/^\s*2\s+Alice/m, 'line numbers not shown until Enter is pressed');
 
     send_keys('Enter');
     my $after_n = capture();
-    like($after_n, qr/^\s*1\s+Alice/m, 'line numbers shown after pressing Enter');
+    like($after_n, qr/^\s*2\s+Alice/m, 'line numbers shown after pressing Enter');
 
     send_keys('N');
     my $prompt_off = capture();
@@ -362,7 +368,7 @@ subtest 'display toggles for line numbers and column numbers' => sub {
 
     send_keys('Enter');
     my $off_n = capture();
-    unlike($off_n, qr/^\s*1\s+Alice/m, 'line numbers hidden after pressing Enter');
+    unlike($off_n, qr/^\s*2\s+Alice/m, 'line numbers hidden after pressing Enter');
 
     # Pressing Esc after '-' cancels prompt
     send_keys('-');
@@ -433,7 +439,7 @@ subtest 'search and filter interactive workflows' => sub {
     # Clear search
     send_keys('/', 'Enter');
     my $cleared_search = capture();
-    like($cleared_search, qr/Rows 1-/, 'clearing search restores standard status');
+    like($cleared_search, qr/Rows 2-/, 'clearing search restores standard status');
 
     # & filter option and empty expression clears
     send_keys('&');
@@ -766,6 +772,102 @@ subtest 'mouse wheel scrolling' => sub {
     send_mouse("\e[<65;1;1M"); # wheel down should be ignored when --no-mouse
     my $no_mouse_screen = capture();
     like($no_mouse_screen, qr/Alice/, 'Alice still visible when mouse is disabled');
+    teardown();
+};
+
+# ------------------------------------------------------------
+# Suite 11: ANSI Color Passthrough
+# ------------------------------------------------------------
+subtest 'ansi color passthrough in tui' => sub {
+    launch(cmd => "$dless $fixtures/ansi.tsv", width => 80, height => 24);
+    my $screen = capture();
+    like($screen, qr/name\s+age\s+score\s+status/, 'headers visible with proper spacing');
+    like($screen, qr/Alice\s+30\s+98\.5\s+active/, 'Alice row visible and properly aligned');
+    like($screen, qr/Bob\s+25\s+72\.0\s+pending/, 'Bob row visible');
+
+    my $raw = capture_raw();
+    like($raw, qr/\e\[(?:0;)?31mAlice/, 'ANSI color for Alice passed through');
+    like($raw, qr/\e\[(?:0;)?34mBob/,   'ANSI color for Bob passed through');
+    like($raw, qr/\e\[(?:0;)?33mactive/,'ANSI color for active status passed through');
+
+    # Search against visible text
+    send_keys('/', 'Alice', 'Enter');
+    select(undef, undef, undef, 0.05);
+    my $search_screen = capture();
+    like($search_screen, qr/Alice/, 'search finds Alice by visible text');
+
+    # Filter against visible text
+    send_keys('&', 'pending', 'Enter');
+    select(undef, undef, undef, 0.05);
+    my $filtered_screen = capture();
+    like($filtered_screen, qr/Bob/, 'filtered view shows Bob');
+    unlike($filtered_screen, qr/Alice/, 'Alice row filtered out');
+
+    teardown();
+};
+
+# ------------------------------------------------------------
+# Suite 12: Comment Lines (# prefix)
+# ------------------------------------------------------------
+subtest 'comment lines in tui' => sub {
+    launch(cmd => "$dless --header=3 $fixtures/comments.tsv", width => 80, height => 24);
+    my $screen = capture();
+    like($screen, qr/name\s+age\s+city/, 'header row 3 shows column headers');
+    like($screen, qr/# File: comments\.tsv/, 'header row 1 visible');
+    like($screen, qr/# Description: test file with comments/, 'header row 2 visible');
+    like($screen, qr/Alice\s+30\s+New York/, 'Alice data row visible');
+    like($screen, qr/# Note: Bob will move next month/, 'interleaved comment visible unsplit');
+    like($screen, qr/Bob\s+25\s+Los Angeles/, 'Bob data row visible');
+
+    # Line numbers test with -N (physical line numbers)
+    teardown();
+    launch(cmd => "$dless --header=3 -N $fixtures/comments.tsv", width => 80, height => 24);
+    my $screen_n = capture();
+    like($screen_n, qr/^\s*4\s+Alice\s+30/m, 'Alice data row has physical line number 4');
+    like($screen_n, qr/^\s*5\s+# Note: Bob/m, 'interleaved comment has physical line number 5');
+
+    # Search inside comments
+    send_keys('/', 'remarks', 'Enter');
+    select(undef, undef, undef, 0.05);
+    my $search_screen = capture();
+    like($search_screen, qr/# Final remarks/, 'search navigates to comment match');
+
+    # Filter matching comment and data row
+    send_keys('&', 'Bob', 'Enter');
+    select(undef, undef, undef, 0.05);
+    my $filtered = capture();
+    like($filtered, qr/# Note: Bob will move next month/, 'filter includes matching comment');
+    like($filtered, qr/Bob\s+25\s+Los Angeles/, 'filter includes matching data row');
+    unlike($filtered, qr/Alice/, 'Alice filtered out');
+
+    teardown();
+};
+
+# ------------------------------------------------------------
+# Suite 13: Header CLI options (--header=LINES and --no-header / -n)
+# ------------------------------------------------------------
+subtest 'header cli options in tui' => sub {
+    # --no-header omits header row and treats line 1 as data
+    launch(cmd => "$dless --no-header $fixtures/basic.tsv", width => 80, height => 24);
+    my $screen_noh = capture();
+    like($screen_noh, qr/name\s+age\s+score/, 'first line visible as data row');
+    like($screen_noh, qr/Alice\s+30\s+98\.5/, 'Alice visible');
+    teardown();
+
+    # -n short option with -N line numbers
+    launch(cmd => "$dless -n -N $fixtures/basic.tsv", width => 80, height => 24);
+    my $screen_n = capture();
+    like($screen_n, qr/^\s*1\s+name\s+age\s+score/m, 'first line has physical line number 1');
+    like($screen_n, qr/^\s*2\s+Alice\s+30/m, 'Alice has physical line number 2');
+    teardown();
+
+    # --header=2 with -N
+    launch(cmd => "$dless --header=2 -N $fixtures/comments.tsv", width => 80, height => 24);
+    my $screen_h2 = capture();
+    like($screen_h2, qr/# File: comments\.tsv/, 'header line 1');
+    like($screen_h2, qr/# Description:/, 'header line 2');
+    like($screen_h2, qr/^\s*3\s+name\s+age\s+city/m, 'data row 1 has physical line number 3');
+    like($screen_h2, qr/Rows 3-/, 'status bar shows starting physical row 3');
     teardown();
 };
 

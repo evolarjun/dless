@@ -18,7 +18,7 @@ use POSIX qw(ttyname);
 use File::Temp qw(tempfile);
 
 # ------ Version & Constants ------------------------------
-our $VERSION = '0.2';
+our $VERSION = '0.5';
 
 use constant MAX_ANALYSIS_ROWS => 10_000;
 use constant H_SCROLL_STEP     => 10;
@@ -39,11 +39,13 @@ sub format_usage_message {
     return <<"END";
 Tab-delimited or CSV file viewer.
 
-Usage: dless [-d DELIM | -c] [-N] [-v] [--no-mouse] [FILE]
-       cat FILE | dless [-d DELIM | -c] [-N] [-v] [--no-mouse]
+Usage: dless [-d DELIM | -c] [--header LINES | -n] [-N] [-v] [--no-mouse] [FILE]
+       cat FILE | dless [-d DELIM | -c] [--header LINES | -n] [-N] [-v] [--no-mouse]
 Options:
   -d, --delimiter DELIM  Field delimiter (default: tab)
   -c, --csv              Parse RFC 4180 CSV (removes quotes and unescapes data)
+      --header LINES     Number of header lines (default: 1)
+  -n, --no-header        Do not display header (equivalent to --header 0)
   -N                     Show line numbers
       --no-mouse         Disable mouse tracking
   -v, --version          Show version number
@@ -57,8 +59,8 @@ END
 
 sub format_detailed_help {
     return <<"END";
-Usage: dless [-d DELIM | -c] [-N] [-v] [--no-mouse] [FILE]
-       cat FILE | dless [-d DELIM | -c] [-N] [-v] [--no-mouse]
+Usage: dless [-d DELIM | -c] [--header LINES | -n] [-N] [-v] [--no-mouse] [FILE]
+       cat FILE | dless [-d DELIM | -c] [--header LINES | -n] [-N] [-v] [--no-mouse]
 
 A tab-delimited or CSV file viewer with fixed-width columns and horizontal
 scrolling. Supports automatic decompression of gzip and zstd files.
@@ -66,6 +68,8 @@ scrolling. Supports automatic decompression of gzip and zstd files.
 Options:
   -d, --delimiter DELIM  Field delimiter (default: tab)
   -c, --csv              Parse RFC 4180 CSV (removes quotes and unescapes data)
+      --header LINES     Number of header lines (default: 1)
+  -n, --no-header        Do not display header (equivalent to --header 0)
   -N                     Show line numbers
       --no-mouse         Disable mouse tracking
   -v, --version          Show version number
@@ -184,10 +188,12 @@ sub compile_regex {
 sub parse_cli_args {
     my (@args) = @_;
     my ($delim, $csv, $help, $numbers, $version, $no_mouse);
-    $numbers  = 0;
-    $help     = 0;
-    $version  = 0;
-    $no_mouse = 0;
+    $numbers      = 0;
+    $help         = 0;
+    $version      = 0;
+    $no_mouse     = 0;
+    my $header_lines = 1;
+    my $header_err;
     my $warn = '';
     my $ok;
     {
@@ -200,7 +206,21 @@ sub parse_cli_args {
             'help|h'        => \$help,
             'v|version'     => \$version,
             'no-mouse'      => \$no_mouse,
+            'header=s'      => sub {
+                my ($opt_name, $val) = @_;
+                if ($val !~ /^\d+$/) {
+                    $header_err = '--header requires a non-negative integer';
+                    return;
+                }
+                $header_lines = int($val);
+            },
+            'no-header|n'   => sub {
+                $header_lines = 0;
+            },
         );
+    }
+    if ($header_err) {
+        return (undef, $header_err);
     }
     if (!$ok) {
         $warn =~ s/\s+$//;
@@ -218,6 +238,7 @@ sub parse_cli_args {
         delimiter    => $delim,
         csv          => $csv ? 1 : 0,
         line_numbers => $numbers ? 1 : 0,
+        header_lines => $header_lines,
         mouse        => $no_mouse ? 0 : 1,
         help         => $help ? 1 : 0,
         version      => $version ? 1 : 0,
@@ -363,26 +384,50 @@ sub visible_to_data_row {
     return $vis_idx;
 }
 
+# Check if a line is a comment line (starts with '#').
+sub is_comment_line {
+    my ($line) = @_;
+    return 0 unless defined $line;
+    my $clean = strip_sgr($line);
+    return $clean =~ /^#/ ? 1 : 0;
+}
+
 # Parse a raw line into an arrayref of field strings.
+# Comment lines (starting with '#') are returned unsplit as a single-element arrayref.
 sub parse_row_line {
     my ($line, $get_next_line, $opt_csv, $opt_delim) = @_;
     return [] unless defined $line;
+    $line =~ s/\r?\n$//;
+    if (is_comment_line($line)) {
+        return [$line];
+    }
     if ($opt_csv) {
         return parse_csv_line($line, $get_next_line);
     }
     $opt_delim //= "\t";
-    $line =~ s/\r?\n$//;
     return [split /\Q$opt_delim\E/, $line, -1];
 }
 
+# Get 1-based physical file line number for data row $ri.
+sub get_row_line_num {
+    my ($line_nums_packed, $ri, $header_lines) = @_;
+    return undef unless defined $ri;
+    if (defined $line_nums_packed && length($line_nums_packed) >= ($ri + 1) * 8) {
+        return packed_get($line_nums_packed, $ri);
+    }
+    return $ri + 1 + ($header_lines // 1);
+}
+
 # Index an input stream or filehandle into a packed 64-bit offsets string.
-# Returns ($header, $offsets_packed, $n_rows, $n_cols, \@sample_rows)
+# Returns ($header, $offsets_packed, $n_rows, $n_cols, \@sample_rows, $phys_line_count, $line_nums_packed)
 sub index_stream {
-    my ($in, $sink_fh, $opt_csv, $opt_delim, $max_analysis_rows) = @_;
+    my ($in, $sink_fh, $opt_csv, $opt_delim, $max_analysis_rows, $opt_header_lines) = @_;
     $opt_delim          //= "\t";
     $max_analysis_rows  //= MAX_ANALYSIS_ROWS;
+    $opt_header_lines   //= 1;
 
-    my $curr_offset    = 0;
+    my $curr_offset     = 0;
+    my $phys_line_count = 0;
     my $read_line = sub {
         my $l;
         if (ref($in) eq 'CODE') {
@@ -391,6 +436,7 @@ sub index_stream {
             $l = <$in>;
         }
         return undef unless defined $l;
+        $phys_line_count++;
         if (defined $sink_fh) {
             print $sink_fh $l;
         }
@@ -398,40 +444,69 @@ sub index_stream {
         return $l;
     };
 
-    my $first_line = $read_line->();
-    return (undef, undef, 0, 0, []) unless defined $first_line;
-
-    my $header = parse_row_line($first_line, $read_line, $opt_csv, $opt_delim);
-    my $n_cols = scalar(@$header);
-    my $offsets_packed = '';
-    my $n_rows = 0;
+    my $offsets_packed   = '';
+    my $line_nums_packed = '';
+    my $n_rows           = 0;
     my @sample_rows;
+    my @headers;
+    my $n_cols           = 0;
 
+    # Read first $opt_header_lines as headers
+    for (my $h_idx = 0; $h_idx < $opt_header_lines; $h_idx++) {
+        my $line = $read_line->();
+        last unless defined $line;
+        my $fields = parse_row_line($line, $read_line, $opt_csv, $opt_delim);
+        $n_cols = scalar(@$fields) if scalar(@$fields) > $n_cols;
+        push @headers, $fields;
+    }
+
+    # Read remaining lines as data/comment rows
     while (1) {
         my $row_start_offset = $curr_offset;
+        my $row_start_line   = $phys_line_count + 1;
         my $line = $read_line->();
         last unless defined $line;
 
-        $offsets_packed .= pack('Q', $row_start_offset);
+        $offsets_packed   .= pack('Q', $row_start_offset);
+        $line_nums_packed .= pack('Q', $row_start_line);
         $n_rows++;
 
-        if ($n_rows <= $max_analysis_rows) {
-            my $fields = parse_row_line($line, $read_line, $opt_csv, $opt_delim);
-            $n_cols = scalar(@$fields) if scalar(@$fields) > $n_cols;
-            push @sample_rows, $fields;
+        if (is_comment_line($line)) {
+            # Excluded from sample rows / column width analysis
         } else {
-            if ($opt_csv && index($line, '"') != -1) {
-                parse_csv_line($line, $read_line);
+            if ($n_rows <= $max_analysis_rows) {
+                my $fields = parse_row_line($line, $read_line, $opt_csv, $opt_delim);
+                $n_cols = scalar(@$fields) if scalar(@$fields) > $n_cols;
+                push @sample_rows, $fields;
+            } else {
+                if ($opt_csv && index($line, '"') != -1) {
+                    parse_csv_line($line, $read_line);
+                }
             }
         }
     }
 
-    push @$header, '' while @$header < $n_cols;
+    if ($n_rows == 0 && scalar(@headers) == 0) {
+        return (undef, undef, 0, 0, []);
+    }
+
+    for my $h (@headers) {
+        push @$h, '' while @$h < $n_cols;
+    }
     if (defined $sink_fh) {
         $sink_fh->flush if $sink_fh->can('flush');
     }
 
-    return ($header, $offsets_packed, $n_rows, $n_cols, \@sample_rows);
+    my $header_ret;
+    if ($opt_header_lines == 0) {
+        $header_ret = [];
+    } elsif ($opt_header_lines == 1) {
+        $header_ret = $headers[0] // [];
+    } else {
+        $header_ret = \@headers;
+    }
+
+    return ($header_ret, $offsets_packed, $n_rows, $n_cols, \@sample_rows, $phys_line_count, $line_nums_packed);
 }
 
 # Seek to data row $row_idx in $fh and return the parsed arrayref of fields.
@@ -474,27 +549,164 @@ sub start_search_status_msg {
     return undef;
 }
 
+# Strip ANSI SGR escape sequences (\e[[0-9;]*m) from a string.
+sub strip_sgr {
+    my ($str) = @_;
+    return '' unless defined $str;
+    $str =~ s/\e\[[0-9;]*m//g;
+    return $str;
+}
+
+# Sanitize cell value: preserves valid SGR escape sequences, converts non-SGR
+# control characters and unsupported escape sequences to spaces.
+sub sanitize_cell_value {
+    my ($val) = @_;
+    return '' unless defined $val;
+    my @parts = split /(\e\[[0-9;]*m)/, $val;
+    for (my $i = 0; $i < @parts; $i++) {
+        if ($i % 2 == 0) {
+            $parts[$i] =~ s/\e\[.*?[\x40-\x7e]/ /g;
+            $parts[$i] =~ s/[\x00-\x1f\x7f]/ /g;
+        }
+    }
+    return join('', @parts);
+}
+
+# Slice a string containing ANSI SGR codes from visible character index $start with visible length $len.
+# Carries forward active ANSI styles up to $start, outputs the visible characters, and appends \e[0m if styles were active.
+sub slice_visible_ansi {
+    my ($str, $start, $len, $with_truncation) = @_;
+    return '' unless defined $str && defined $len && $len > 0;
+    $start //= 0;
+    $start = max(0, $start);
+    $with_truncation //= 0;
+
+    my $u = $str;
+    utf8::decode($u) unless utf8::is_utf8($u);
+
+    my @tokens = split /(\e\[[0-9;]*m)/, $u;
+    my @active_styles;
+    my $vis_idx = 0;
+    my $slice = '';
+    my $chars_collected = 0;
+    my $has_emitted_style = 0;
+
+    for my $token (@tokens) {
+        next unless length($token);
+        if ($token =~ /^\e\[([0-9;]*)m$/) {
+            my $codes = $1;
+            if ($codes eq '' || $codes eq '0' || $codes eq '00') {
+                @active_styles = ();
+            } elsif ($codes =~ /^0;(.+)$/) {
+                @active_styles = ("\e[${1}m");
+            } else {
+                push @active_styles, $token;
+            }
+            if ($vis_idx >= $start && $chars_collected < $len) {
+                $slice .= $token;
+                $has_emitted_style = 1;
+            }
+        } else {
+            my $tlen = length($token);
+            my $t_end_vis = $vis_idx + $tlen;
+
+            if ($t_end_vis > $start && $chars_collected < $len) {
+                my $sub_start = max(0, $start - $vis_idx);
+                my $sub_len   = min($tlen - $sub_start, $len - $chars_collected);
+
+                if ($chars_collected == 0 && @active_styles && !$has_emitted_style) {
+                    $slice .= join('', @active_styles);
+                    $has_emitted_style = 1;
+                }
+
+                $slice .= substr($token, $sub_start, $sub_len);
+                $chars_collected += $sub_len;
+            }
+
+            $vis_idx += $tlen;
+            last if $chars_collected >= $len;
+        }
+    }
+
+    if ($with_truncation) {
+        if ($chars_collected == 0 && @active_styles && !$has_emitted_style) {
+            $slice .= join('', @active_styles);
+            $has_emitted_style = 1;
+        }
+        $slice .= '>';
+    }
+
+    if ($has_emitted_style || @active_styles) {
+        $slice .= "\e[0m";
+    }
+
+    utf8::encode($slice) if utf8::is_utf8($slice);
+    return $slice;
+}
+
+# Render a visible horizontal slice of a single cell.
+# $v_offset_in_cell: start position within logical cell (0 .. col_w - 1)
+# $v_len_in_cell   : length of slice to render
+sub render_cell_slice {
+    my ($val, $col_w, $is_numeric, $v_offset_in_cell, $v_len_in_cell) = @_;
+    $val //= '';
+    my $clean = sanitize_cell_value($val);
+    my $str = $clean;
+    utf8::decode($str) unless utf8::is_utf8($str);
+    my $vis = strip_sgr($str);
+    my $vis_len = length($vis);
+
+    my $vis_w = min($vis_len, $col_w);
+    my $pad = $col_w - $vis_w;
+
+    my $cell_content;
+    if ($vis_len > $col_w) {
+        $cell_content = slice_visible_ansi($clean, 0, $col_w - 1, 1);
+        $vis_w = $col_w;
+    } else {
+        if ($clean =~ /\e\[[0-9;]*m/) {
+            $cell_content = slice_visible_ansi($clean, 0, $vis_len, 0);
+        } else {
+            $cell_content = $clean;
+        }
+    }
+
+    my $res = '';
+    if ($is_numeric) {
+        # Layout: [pad spaces: 0 .. pad-1] [cell_content: pad .. col_w-1]
+        if ($v_offset_in_cell < $pad) {
+            my $pad_in_view = min($pad - $v_offset_in_cell, $v_len_in_cell);
+            $res .= ' ' x $pad_in_view;
+            my $rem = $v_len_in_cell - $pad_in_view;
+            if ($rem > 0) {
+                $res .= slice_visible_ansi($cell_content, 0, $rem, 0);
+            }
+        } else {
+            my $text_start = $v_offset_in_cell - $pad;
+            $res .= slice_visible_ansi($cell_content, $text_start, $v_len_in_cell, 0);
+        }
+    } else {
+        # Layout: [cell_content: 0 .. vis_w-1] [pad spaces: vis_w .. col_w-1]
+        if ($v_offset_in_cell < $vis_w) {
+            my $t_len = min($v_len_in_cell, $vis_w - $v_offset_in_cell);
+            $res .= slice_visible_ansi($cell_content, $v_offset_in_cell, $t_len, 0);
+            my $rem = $v_len_in_cell - $t_len;
+            $res .= ' ' x $rem if $rem > 0;
+        } else {
+            $res .= ' ' x $v_len_in_cell;
+        }
+    }
+
+    utf8::encode($res) if utf8::is_utf8($res);
+    return $res;
+}
+
 # Format a single cell into a fixed-width byte string.
 # Long values are truncated with '>'; short values are padded.
 # Numeric columns are right-aligned; text columns are left-aligned.
 sub format_cell {
     my ($val, $width, $is_numeric) = @_;
-    $val //= '';
-    $val =~ s/[\x00-\x1f]/ /g;
-    my $str = $val;
-    utf8::decode($str);
-    if (length($str) > $width) {
-        $str = substr($str, 0, $width - 1) . '>';
-    }
-    my $pad = $width - length($str);
-    my $res;
-    if ($pad > 0) {
-        $res = $is_numeric ? (' ' x $pad) . $str : $str . (' ' x $pad);
-    } else {
-        $res = $str;
-    }
-    utf8::encode($res);
-    return $res;
+    return render_cell_slice($val, $width, $is_numeric, 0, $width);
 }
 
 # Format a line number prefix for a row.
@@ -533,14 +745,15 @@ sub find_row_matching_cols {
     $opt_delim //= "\t";
     return [] unless defined $regex && defined $row && @$row;
 
-    my $line = join($opt_delim, @$row);
+    my @stripped_row = map { strip_sgr($_ // '') } @$row;
+    my $line = join($opt_delim, @stripped_row);
     return [] unless $line =~ $regex;
 
     my @col_ranges;
     my $pos_idx = 0;
     my $d_len   = length($opt_delim);
     for my $ci (0 .. $n_cols - 1) {
-        my $val_len = ($ci < @$row && defined $row->[$ci]) ? length($row->[$ci]) : 0;
+        my $val_len = ($ci < @stripped_row && defined $stripped_row[$ci]) ? length($stripped_row[$ci]) : 0;
         my $start   = $pos_idx;
         my $end     = $start + max(0, $val_len - 1);
         push @col_ranges, [$start, $end];
@@ -589,12 +802,19 @@ sub find_next_match {
         my $line = <$fh>;
         return (undef, []) unless defined $line;
 
+        $line =~ s/\r?\n$//;
+        if (is_comment_line($line)) {
+            my $stripped_line = strip_sgr($line);
+            return ($ri, []) unless $stripped_line =~ $regex;
+            return ($ri, [0]);
+        }
+
         my $fields;
         if ($opt_csv) {
             $fields = parse_csv_line($line, sub { scalar <$fh> });
         } else {
-            $line =~ s/\r?\n$//;
-            return ($ri, []) unless $line =~ $regex;
+            my $stripped_line = strip_sgr($line);
+            return ($ri, []) unless $stripped_line =~ $regex;
             $fields = [split /\Q$opt_delim\E/, $line, -1];
         }
         my $cols = find_row_matching_cols($fields, $n_cols, $regex, $opt_delim);
@@ -688,24 +908,30 @@ sub filter_indexed_rows {
     return '' unless defined $n_rows && $n_rows > 0 && defined $offsets_packed && length($offsets_packed) >= 8;
 
     $opt_delim //= ($opt_csv ? ',' : "\t");
-    my $first_offset = packed_get($offsets_packed, 0);
-    return '' unless defined $first_offset;
-    seek($fh, $first_offset, 0) or return '';
-
     my $packed = '';
     for my $ri (0 .. $n_rows - 1) {
+        my $offset = packed_get($offsets_packed, $ri);
+        last unless defined $offset;
+        seek($fh, $offset, 0) or last;
         my $line = <$fh>;
         last unless defined $line;
 
-        if ($opt_csv) {
+        $line =~ s/\r?\n$//;
+        if (is_comment_line($line)) {
+            my $stripped_line = strip_sgr($line);
+            if ($stripped_line =~ $regex) {
+                $packed .= pack('Q', $ri);
+            }
+        } elsif ($opt_csv) {
             my $fields = parse_csv_line($line, sub { scalar <$fh> });
-            my $joined = join($opt_delim, @$fields);
+            my @stripped_fields = map { strip_sgr($_ // '') } @$fields;
+            my $joined = join($opt_delim, @stripped_fields);
             if ($joined =~ $regex) {
                 $packed .= pack('Q', $ri);
             }
         } else {
-            $line =~ s/\r?\n$//;
-            if ($line =~ $regex) {
+            my $stripped_line = strip_sgr($line);
+            if ($stripped_line =~ $regex) {
                 $packed .= pack('Q', $ri);
             }
         }
@@ -740,12 +966,13 @@ sub render_clipped_row {
     # Precompute overlapping columns for search_regex on full line
     my %overlapping_cols;
     if (defined $search_regex) {
-        my $line = join($opt_delim, @$fields_ref);
+        my @stripped_fields = map { strip_sgr($_ // '') } @$fields_ref;
+        my $line = join($opt_delim, @stripped_fields);
         my @col_ranges;
         my $pos_idx = 0;
         my $d_len   = length($opt_delim);
         for my $ci (0 .. $#$col_widths_ref) {
-            my $val_len = ($ci < @$fields_ref && defined $fields_ref->[$ci]) ? length($fields_ref->[$ci]) : 0;
+            my $val_len = ($ci < @stripped_fields && defined $stripped_fields[$ci]) ? length($stripped_fields[$ci]) : 0;
             my $start   = $pos_idx;
             my $end     = $start + max(0, $val_len - 1);
             push @col_ranges, [$start, $end, $val_len];
@@ -781,7 +1008,6 @@ sub render_clipped_row {
         my $col_w     = $col_widths_ref->[$ci];
         my $val       = $fields_ref->[$ci] // '';
         my $is_hidden = ($is_hidden_ref && $is_hidden_ref->[$ci]);
-        my $cell      = $is_hidden ? '|' : format_cell($val, $col_w, $is_numeric_ref->[$ci]);
 
         # Cell spans logical positions [$curr_pos, $curr_pos + $col_w - 1]
         my $cell_start = $curr_pos;
@@ -798,32 +1024,21 @@ sub render_clipped_row {
             } else {
                 my $v_offset_in_cell = $v_start - $cell_start;
                 my $v_len_in_cell    = $v_end - $v_start + 1;
-
-                my $str = $val;
-                $str =~ s/[\x00-\x1f]/ /g;
-                utf8::decode($str);
-                if (length($str) > $col_w) {
-                    $str = substr($str, 0, $col_w - 1) . '>';
-                }
-                my $pad = $col_w - length($str);
-                my $full_cell = $is_numeric_ref->[$ci] ? (' ' x $pad) . $str : $str . (' ' x $pad);
-
-                my $sub_cell = substr($full_cell, $v_offset_in_cell, $v_len_in_cell);
-                utf8::encode($sub_cell);
-                $cell_vis = $sub_cell;
+                $cell_vis = render_cell_slice($val, $col_w, $is_numeric_ref->[$ci], $v_offset_in_cell, $v_len_in_cell);
             }
 
             if (defined $search_regex && $overlapping_cols{$ci}) {
+                my $stripped_vis = strip_sgr($cell_vis);
                 if ($row_idx == $active_row && $ci == $active_col) {
-                    $output .= "\e[42;30m$cell_vis\e[0m";  # active: black on green bg
+                    $output .= "\e[42;30m$stripped_vis\e[0m";  # active: black on green bg
                 } else {
-                    $output .= "\e[32m$cell_vis\e[0m";     # other match: green text
+                    $output .= "\e[32m$stripped_vis\e[0m";     # other match: green text
                 }
             } else {
                 $output .= $cell_vis;
             }
-            my $t = $cell_vis;
-            utf8::decode($t);
+            my $t = strip_sgr($cell_vis);
+            utf8::decode($t) unless utf8::is_utf8($t);
             $printed_len += length($t);
         }
 
@@ -849,6 +1064,39 @@ sub render_clipped_row {
     }
 
     return $output;
+}
+
+# Render a comment row without delimiter splitting.
+# $comment      : full comment line text
+# $h_offset     : horizontal scroll offset
+# $width        : viewport width
+# $row_idx      : 0-based data row index
+# $search_regex : compiled regex or undef
+# $active_match : [active_row_idx, active_col_idx] or undef
+sub render_clipped_comment {
+    my ($comment, $h_offset, $width, $row_idx, $search_regex, $active_match) = @_;
+    $comment //= '';
+    $h_offset //= 0;
+    $width    //= 80;
+    my $clean = sanitize_cell_value($comment);
+    my $active_row = defined $active_match ? $active_match->[0] : -1;
+
+    my $cell_vis = slice_visible_ansi($clean, $h_offset, $width, 0);
+    my $vis_len  = length(strip_sgr($cell_vis));
+    if ($vis_len < $width) {
+        $cell_vis .= ' ' x ($width - $vis_len);
+    }
+
+    if (defined $search_regex && strip_sgr($comment) =~ $search_regex) {
+        my $stripped_vis = strip_sgr($cell_vis);
+        if (defined $row_idx && $row_idx == $active_row) {
+            return "\e[42;30m$stripped_vis\e[0m";
+        } else {
+            return "\e[32m$stripped_vis\e[0m";
+        }
+    }
+
+    return $cell_vis;
 }
 
 # Compute horizontal scroll offset for a target column during search.
@@ -939,39 +1187,15 @@ sub render_clipped_header {
                 $cell_vis = '|';
             } else {
                 my $v_offset_in_cell = $v_start - $cell_start;
-                my $str = $val;
-                $str =~ s/[\x00-\x1f]/ /g;
-                utf8::decode($str);
-
-                # If this column is partially scrolled off to the left ($v_offset_in_cell > 0),
-                # keep the header label visible at the left of the visible span.
-                # If it is numeric and fully visible or scrolled, left-align it or position it
-                # within the cell so it doesn't disappear to the far right.
-                my $full_cell;
                 if ($v_offset_in_cell > 0) {
-                    if (length($str) > $col_w) {
-                        $str = substr($str, 0, $col_w - 1) . '>';
-                    }
-                    my $pad = $col_w - length($str);
-                    $full_cell = (' ' x $v_offset_in_cell) . $str . (' ' x max(0, $pad - $v_offset_in_cell));
-                    if (length($full_cell) > $col_w) {
-                        $full_cell = substr($full_cell, 0, $col_w);
-                    }
+                    $cell_vis = render_cell_slice($val, $vis_w, 0, 0, $vis_w);
                 } else {
-                    if (length($str) > $col_w) {
-                        $str = substr($str, 0, $col_w - 1) . '>';
-                    }
-                    my $pad = $col_w - length($str);
-                    $full_cell = $is_numeric_ref->[$ci] ? (' ' x $pad) . $str : $str . (' ' x $pad);
+                    $cell_vis = render_cell_slice($val, $col_w, $is_numeric_ref->[$ci], 0, $vis_w);
                 }
-
-                my $sub_cell = substr($full_cell, $v_offset_in_cell, $vis_w);
-                utf8::encode($sub_cell);
-                $cell_vis = $sub_cell;
             }
             $output .= $cell_vis;
-            my $t = $cell_vis;
-            utf8::decode($t);
+            my $t = strip_sgr($cell_vis);
+            utf8::decode($t) unless utf8::is_utf8($t);
             $printed_len += length($t);
         }
 
@@ -1039,9 +1263,12 @@ sub get_visible_field_max_widths {
     my @max_widths = (0) x $n_cols;
     for my $row (@$rows_ref) {
         next unless defined $row;
+        next if @$row == 1 && is_comment_line($row->[0]);
         for my $ci (0 .. $n_cols - 1) {
             my $val = ($ci < @$row && defined $row->[$ci]) ? $row->[$ci] : '';
-            my $len = length($val);
+            my $clean = sanitize_cell_value($val);
+            utf8::decode($clean) unless utf8::is_utf8($clean);
+            my $len = length(strip_sgr($clean));
             $max_widths[$ci] = $len if $len > $max_widths[$ci];
         }
     }
@@ -1083,10 +1310,18 @@ sub adjust_column_widths {
         }
 
         if ($all_full) {
+            my @header_rows = (!defined $header_ref || !@$header_ref) ? ()
+                : (ref($header_ref->[0]) eq 'ARRAY' ? @$header_ref : ($header_ref));
             for my $i (0 .. $n_cols - 1) {
-                my $hw = length($header_ref->[$i] // '');
+                my $max_hw = 0;
+                for my $h_row (@header_rows) {
+                    my $hw_str = sanitize_cell_value($h_row->[$i] // '');
+                    utf8::decode($hw_str) unless utf8::is_utf8($hw_str);
+                    my $hw = length(strip_sgr($hw_str));
+                    $max_hw = $hw if $hw > $max_hw;
+                }
                 my $col_num_w = length($i + 1);
-                $curr_widths_ref->[$i] = max(1, $hw, $col_num_w);
+                $curr_widths_ref->[$i] = max(1, $max_hw, $col_num_w);
                 $is_hidden_ref->[$i]   = 0;
             }
             return (1, "Shrunk all columns to header width");
@@ -1142,9 +1377,17 @@ sub adjust_column_widths {
                 $curr_widths_ref->[$ci] = $orig_widths_ref->[$ci];
                 $is_hidden_ref->[$ci]   = 0;
             } else {
-                my $hw = length($header_ref->[$ci] // '');
+                my @header_rows = (!defined $header_ref || !@$header_ref) ? ()
+                    : (ref($header_ref->[0]) eq 'ARRAY' ? @$header_ref : ($header_ref));
+                my $max_hw = 0;
+                for my $h_row (@header_rows) {
+                    my $hw_str = sanitize_cell_value($h_row->[$ci] // '');
+                    utf8::decode($hw_str) unless utf8::is_utf8($hw_str);
+                    my $hw = length(strip_sgr($hw_str));
+                    $max_hw = $hw if $hw > $max_hw;
+                }
                 my $col_num_w = length($ci + 1);
-                $curr_widths_ref->[$ci] = max(1, $hw, $col_num_w);
+                $curr_widths_ref->[$ci] = max(1, $max_hw, $col_num_w);
                 $is_hidden_ref->[$ci]   = 0;
             }
         }
@@ -1179,20 +1422,46 @@ sub clip_content {
 # Returns arrayref of widths.
 sub compute_col_widths {
     my ($rows_ref, $header_ref, $n_cols, $limit) = @_;
+    $n_cols //= 0;
+    return [] if $n_cols <= 0;
+
+    my @header_rows = (!defined $header_ref || !@$header_ref) ? ()
+        : (ref($header_ref->[0]) eq 'ARRAY' ? @$header_ref : ($header_ref));
+
     my @widths;
     for my $ci (0 .. $n_cols - 1) {
         my $col_num_w = length($ci + 1);
-        $widths[$ci] = max(length($header_ref->[$ci] // ''), $col_num_w);
+        my $max_hw = 0;
+        for my $h_row (@header_rows) {
+            my $h_str = sanitize_cell_value($h_row->[$ci] // '');
+            utf8::decode($h_str) unless utf8::is_utf8($h_str);
+            my $h_len = length(strip_sgr($h_str));
+            $max_hw = $h_len if $h_len > $max_hw;
+        }
+        $widths[$ci] = max(1, $max_hw, $col_num_w);
     }
     my $max_ri = defined $limit ? min($limit - 1, $#$rows_ref) : $#$rows_ref;
     for my $ri (0 .. $max_ri) {
         my $row = $rows_ref->[$ri];
         for my $ci (0 .. $n_cols - 1) {
-            my $len = length($row->[$ci] // '');
+            my $val = sanitize_cell_value($row->[$ci] // '');
+            utf8::decode($val) unless utf8::is_utf8($val);
+            my $len = length(strip_sgr($val));
             $widths[$ci] = $len if $len > $widths[$ci];
         }
     }
     return \@widths;
+}
+
+# Check if a single cell string represents a numeric value (ignoring ANSI SGR codes).
+sub is_numeric_value {
+    my ($val) = @_;
+    return 0 unless defined $val;
+    my $clean = strip_sgr($val);
+    $clean =~ s/^\s+|\s+$//g;
+    return 0 if $clean eq '';
+    return 1 if $clean =~ /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+    return 0;
 }
 
 # Determine which columns are numeric.
@@ -1212,11 +1481,12 @@ sub detect_numeric {
         my $row = $rows_ref->[$ri];
         for my $ci (0 .. $n_cols - 1) {
             my $val = $row->[$ci] // '';
-            next if $val eq '';
+            my $clean_val = strip_sgr($val);
+            $clean_val =~ s/^\s+|\s+$//g;
+            next if $clean_val eq '';
             $has_val[$ci] = 1;
             next unless $flags[$ci];
-            $flags[$ci] = 0
-                unless $val =~ /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+            $flags[$ci] = 0 unless is_numeric_value($val);
         }
     }
     for my $ci (0 .. $n_cols - 1) {
@@ -1495,14 +1765,15 @@ sub _main {
     }
     detailed_help() if $opts->{help};
 
-    my $opt_delim     = $opts->{delimiter};
-    my $opt_csv       = $opts->{csv};
-    my $opt_line_nums = $opts->{line_numbers};
-    my $opt_mouse     = $opts->{mouse};
+    my $opt_delim        = $opts->{delimiter};
+    my $opt_csv          = $opts->{csv};
+    my $opt_line_nums    = $opts->{line_numbers};
+    my $opt_header_lines = $opts->{header_lines} // 1;
+    my $opt_mouse        = $opts->{mouse};
     @ARGV             = @{ $opts->{files} };
 
     # ------ Load data ------------------------------
-    my ($filename, $data_fh, $header, $offsets_packed, $n_rows, $n_cols, $sample_rows_ref);
+    my ($filename, $data_fh, $header, $offsets_packed, $n_rows, $n_cols, $sample_rows_ref, $phys_line_count, $line_nums_packed);
 
     if (!-t STDIN) {
         # Data arrives on STDIN (pipe); reopen STDIN from /dev/tty for keyboard.
@@ -1575,8 +1846,8 @@ sub _main {
 
         my $tmp_fh = tempfile(UNLINK => 1);
         binmode($tmp_fh);
-        ($header, $offsets_packed, $n_rows, $n_cols, $sample_rows_ref) =
-            index_stream($get_next, $tmp_fh, $opt_csv, $opt_delim, MAX_ANALYSIS_ROWS);
+        ($header, $offsets_packed, $n_rows, $n_cols, $sample_rows_ref, $phys_line_count, $line_nums_packed) =
+            index_stream($get_next, $tmp_fh, $opt_csv, $opt_delim, MAX_ANALYSIS_ROWS, $opt_header_lines);
 
         if ($fmt) {
             close $stream_fh;
@@ -1618,8 +1889,8 @@ sub _main {
 
             my $tmp_fh = tempfile(UNLINK => 1);
             binmode($tmp_fh);
-            ($header, $offsets_packed, $n_rows, $n_cols, $sample_rows_ref) =
-                index_stream($pipe_fh, $tmp_fh, $opt_csv, $opt_delim, MAX_ANALYSIS_ROWS);
+            ($header, $offsets_packed, $n_rows, $n_cols, $sample_rows_ref, $phys_line_count, $line_nums_packed) =
+                index_stream($pipe_fh, $tmp_fh, $opt_csv, $opt_delim, MAX_ANALYSIS_ROWS, $opt_header_lines);
             close $pipe_fh;
 
             seek($tmp_fh, 0, 0);
@@ -1627,8 +1898,8 @@ sub _main {
         } else {
             open(my $disk_fh, '<', $filename) or die "dless: Cannot open '$filename': $!\n";
             binmode($disk_fh);
-            ($header, $offsets_packed, $n_rows, $n_cols, $sample_rows_ref) =
-                index_stream($disk_fh, undef, $opt_csv, $opt_delim, MAX_ANALYSIS_ROWS);
+            ($header, $offsets_packed, $n_rows, $n_cols, $sample_rows_ref, $phys_line_count, $line_nums_packed) =
+                index_stream($disk_fh, undef, $opt_csv, $opt_delim, MAX_ANALYSIS_ROWS, $opt_header_lines);
             $data_fh = $disk_fh;
         }
     } else {
@@ -1701,13 +1972,18 @@ sub _main {
     my $active_vis_idx = undef;  # 0-based visible row index of active match
     my $status_msg     = undef;
 
+    my @header_rows = (!defined $header || !@$header) ? ()
+        : (ref($header->[0]) eq 'ARRAY' ? @$header : ($header));
+    my $n_header_lines   = scalar(@header_rows);
+    my $total_file_lines = $phys_line_count // ($n_rows + $n_header_lines);
+
     # Rows available for data (total rows minus non-data rows: header, status bar, and optional colnum row)
     my $n_filtered_rows   = sub { visible_row_count($n_rows, $filtered_indices_packed) };
-    my $visible_data_rows = sub { $term_rows - ($show_col_nums ? 3 : 2) };
+    my $visible_data_rows = sub { max(0, $term_rows - (1 + $n_header_lines + ($show_col_nums ? 1 : 0))) };
     my $max_v             = sub { max_vertical_offset($n_filtered_rows->()) };
     my $bottom_v          = sub { bottom_vertical_offset($n_filtered_rows->(), $visible_data_rows->()) };
     my $max_h             = sub {
-        my $avail = $show_line_nums ? max(1, $term_cols - (length($n_rows) + 1)) : $term_cols;
+        my $avail = $show_line_nums ? max(1, $term_cols - (length($total_file_lines) + 1)) : $term_cols;
         max(0, total_line_width($col_widths_ref, $is_hidden_ref) - $avail);
     };
 
@@ -1764,7 +2040,7 @@ sub _main {
             $col_start++ unless ($curr_hidden && $next_hidden);
         }
         my $col_w     = $col_widths_ref->[$c];
-        my $ln_len    = $show_line_nums ? (length($n_rows) + 1) : 0;
+        my $ln_len    = $show_line_nums ? (length($total_file_lines) + 1) : 0;
         my $content_w = max(1, $term_cols - $ln_len);
         $h_offset     = compute_search_h_offset($col_start, $col_w, $content_w, $max_h->());
     };
@@ -1814,7 +2090,7 @@ sub _main {
             $col_start++ unless ($curr_hidden && $next_hidden);
         }
         my $col_w     = $col_widths_ref->[$c];
-        my $ln_len    = $show_line_nums ? (length($n_rows) + 1) : 0;
+        my $ln_len    = $show_line_nums ? (length($total_file_lines) + 1) : 0;
         my $content_w = max(1, $term_cols - $ln_len);
         $h_offset     = compute_search_h_offset($col_start, $col_w, $content_w, $max_h->());
     };
@@ -1823,9 +2099,9 @@ sub _main {
     my $draw_screen = sub {
         my $vdr       = $visible_data_rows->();
         my $output    = $HOME;
-        my $ln_len    = $show_line_nums ? (length($n_rows) + 1) : 0;
+        my $ln_len    = $show_line_nums ? (length($total_file_lines) + 1) : 0;
         my $content_w = max(1, $term_cols - $ln_len);
-        my $header_ln = $show_line_nums ? format_line_num(undef, $n_rows) : '';
+        my $header_ln = $show_line_nums ? format_line_num(undef, $total_file_lines) : '';
 
         # Line 1: column numbers (bold) if enabled
         if ($show_col_nums) {
@@ -1834,9 +2110,11 @@ sub _main {
             $output .= $BOLD . $header_ln . $colnum_clipped . $RESET . $CLEAR_EOL . "\n";
         }
 
-        # Line 2: header (bold)
-        my $header_clipped = render_clipped_header($header, $col_widths_ref, $is_numeric_ref, $h_offset, $content_w, $is_hidden_ref);
-        $output .= $BOLD . $header_ln . $header_clipped . $RESET . $CLEAR_EOL . "\n";
+        # Header rows (bold)
+        for my $h_row (@header_rows) {
+            my $header_clipped = render_clipped_header($h_row, $col_widths_ref, $is_numeric_ref, $h_offset, $content_w, $is_hidden_ref);
+            $output .= $BOLD . $header_ln . $header_clipped . $RESET . $CLEAR_EOL . "\n";
+        }
 
         # Data rows
         my $total_vis = $n_filtered_rows->();
@@ -1844,13 +2122,19 @@ sub _main {
             if ($i < $total_vis) {
                 my $ri         = visible_to_data_row($i, $filtered_indices_packed);
                 my $row        = read_indexed_row($data_fh, $offsets_packed, $ri, $opt_csv, $opt_delim) // [];
-                my @fields     = map { $row->[$_] // '' } (0 .. $n_cols - 1);
-                my $row_prefix = $show_line_nums ? format_line_num($ri, $n_rows) : '';
-                my $clipped    = render_clipped_row(
-                    \@fields, $col_widths_ref, $is_numeric_ref,
-                    $h_offset, $content_w, $ri, $search_regex, $active_match,
-                    $opt_delim, $is_hidden_ref
-                );
+                my $phys_ln    = get_row_line_num($line_nums_packed, $ri, $n_header_lines);
+                my $row_prefix = $show_line_nums ? format_line_num($phys_ln - 1, $total_file_lines) : '';
+                my $clipped;
+                if (@$row == 1 && is_comment_line($row->[0])) {
+                    $clipped = render_clipped_comment($row->[0], $h_offset, $content_w, $ri, $search_regex, $active_match);
+                } else {
+                    my @fields = map { $row->[$_] // '' } (0 .. $n_cols - 1);
+                    $clipped = render_clipped_row(
+                        \@fields, $col_widths_ref, $is_numeric_ref,
+                        $h_offset, $content_w, $ri, $search_regex, $active_match,
+                        $opt_delim, $is_hidden_ref
+                    );
+                }
                 $output .= $BOLD . $row_prefix . $RESET . $clipped . $CLEAR_EOL . "\n";
             } else {
                 $output .= ' ' x $term_cols . $CLEAR_EOL . "\n";
@@ -1888,11 +2172,17 @@ sub _main {
             $output .= "\e[7;33m" . $padded . "\e[0m\e[?25l";
         } else {
             my $total_vis = $n_filtered_rows->();
-            my $first_r   = $total_vis > 0 ? $v_offset + 1                      : 0;
-            my $last_r    = $total_vis > 0 ? min($v_offset + $vdr, $total_vis)  : 0;
+            my ($first_r, $last_r) = (0, 0);
+            if ($total_vis > 0) {
+                my $first_ri = visible_to_data_row($v_offset, $filtered_indices_packed);
+                my $last_vi  = min($v_offset + $vdr - 1, $total_vis - 1);
+                my $last_ri  = visible_to_data_row($last_vi, $filtered_indices_packed);
+                $first_r = get_row_line_num($line_nums_packed, $first_ri, $n_header_lines);
+                $last_r  = get_row_line_num($line_nums_packed, $last_ri, $n_header_lines);
+            }
             my $status    = sprintf(
                 " Rows %d-%d of %d | Col offset: %d | %s",
-                $first_r, $last_r, $total_vis, $h_offset, $filename
+                $first_r, $last_r, $total_file_lines, $h_offset, $filename
             );
             if (length($status) > $term_cols) {
                 $status = substr($status, 0, $term_cols);

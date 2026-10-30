@@ -1,0 +1,8 @@
+# File: comments.tsv
+# Description: test file with comments
+name	age	city
+Alice	30	New York
+# Note: Bob will move next month
+Bob	25	Los Angeles
+# Final remarks
+Carol	42	Chicago

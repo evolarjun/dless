@@ -1362,10 +1362,46 @@ subtest 'parse_cli_args pure function' => sub {
     is($opts9->{delimiter}, ':', 'delimiter option parsed correctly');
     is_deeply($opts9->{files}, ['foo.tsv', 'bar.tsv'], 'remaining args preserved in files');
 
-    # Unknown option -n rejected
-    my ($opts10, $err10) = parse_cli_args('-n');
-    is($opts10, undef, 'unknown option -n returns undef opts');
-    like($err10, qr/Unknown option:\s*n/i, 'unknown option -n error message returned');
+    # Unknown option -x rejected
+    my ($opts10, $err10) = parse_cli_args('-x');
+    is($opts10, undef, 'unknown option -x returns undef opts');
+    like($err10, qr/Unknown option:\s*x/i, 'unknown option -x error message returned');
+
+    # Header options
+    my ($opts_h_def, $err_h_def) = parse_cli_args();
+    is($opts_h_def->{header_lines}, 1, 'default header_lines is 1');
+
+    my ($opts_h2, $err_h2) = parse_cli_args('--header=2');
+    is($err_h2, undef, '--header=2 parsed cleanly');
+    is($opts_h2->{header_lines}, 2, '--header=2 sets header_lines to 2');
+
+    my ($opts_h0, $err_h0) = parse_cli_args('--header=0');
+    is($err_h0, undef, '--header=0 parsed cleanly');
+    is($opts_h0->{header_lines}, 0, '--header=0 sets header_lines to 0');
+
+    my ($opts_no_h, $err_no_h) = parse_cli_args('--no-header');
+    is($err_no_h, undef, '--no-header parsed cleanly');
+    is($opts_no_h->{header_lines}, 0, '--no-header sets header_lines to 0');
+
+    my ($opts_n, $err_n) = parse_cli_args('-n');
+    is($err_n, undef, '-n parsed cleanly');
+    is($opts_n->{header_lines}, 0, '-n sets header_lines to 0');
+
+    # Precedence: last one wins
+    my ($opts_prec1, $err_prec1) = parse_cli_args('--header=3', '-n');
+    is($opts_prec1->{header_lines}, 0, '--header=3 followed by -n yields 0');
+
+    my ($opts_prec2, $err_prec2) = parse_cli_args('-n', '--header=2');
+    is($opts_prec2->{header_lines}, 2, '-n followed by --header=2 yields 2');
+
+    # Invalid header values
+    my ($opts_h_neg, $err_h_neg) = parse_cli_args('--header=-1');
+    is($opts_h_neg, undef, '--header=-1 returns undef opts');
+    like($err_h_neg, qr/header.*non-negative/i, '--header=-1 returns validation error');
+
+    my ($opts_h_str, $err_h_str) = parse_cli_args('--header=abc');
+    is($opts_h_str, undef, '--header=abc returns undef opts');
+    like($err_h_str, qr/header/i, '--header=abc returns error');
 
     # Conflicting --csv and -d
     my ($opts11, $err11) = parse_cli_args('--csv', '-d', ',');
@@ -1553,14 +1589,313 @@ subtest 'parse_mouse_event' => sub {
 # ---------------------------------------------------------------------------
 subtest 'version and usage reporting' => sub {
     our $VERSION;
-    is($VERSION, '0.2', '$VERSION is 0.2');
-    is(format_version_message(), "dless 0.2\n", 'format_version_message returns expected string');
+    is($VERSION, '0.5', '$VERSION is 0.5');
+    is(format_version_message(), "dless 0.5\n", 'format_version_message returns expected string');
     like(format_usage_message(), qr/-v,\s*--version/, 'format_usage_message documents -v, --version');
     like(format_detailed_help(), qr/-v,\s*--version/, 'format_detailed_help documents -v, --version');
     like(format_usage_message(), qr/--no-mouse/, 'format_usage_message documents --no-mouse');
     like(format_detailed_help(), qr/--no-mouse/, 'format_detailed_help documents --no-mouse');
+    like(format_usage_message(), qr/--header\s+LINES/, 'format_usage_message documents --header');
+    like(format_usage_message(), qr/-n,\s*--no-header/, 'format_usage_message documents -n, --no-header');
+    like(format_detailed_help(), qr/--header\s+LINES/, 'format_detailed_help documents --header');
+    like(format_detailed_help(), qr/-n,\s*--no-header/, 'format_detailed_help documents -n, --no-header');
     like(format_detailed_help(), qr/Mouse wheel/i, 'format_detailed_help documents Mouse wheel');
     like(format_detailed_help(), qr/Shift-mouse wheel\s+Scroll left\/right 1 character/, 'format_detailed_help documents 1 character scroll');
+};
+
+# ---------------------------------------------------------------------------
+# ANSI color passthrough and field width calculations
+# ---------------------------------------------------------------------------
+subtest 'strip_sgr helper' => sub {
+    is(strip_sgr("\e[31mhello\e[0m"), 'hello', 'strips simple 16-color fg and reset');
+    is(strip_sgr("\e[1;32;40mbold green\e[0m"), 'bold green', 'strips composite SGR');
+    is(strip_sgr("\e[38;5;196m256color\e[m"), '256color', 'strips 256-color and empty reset');
+    is(strip_sgr("\e[38;2;255;0;128mtruecolor\e[0m"), 'truecolor', 'strips 24-bit RGB SGR');
+    is(strip_sgr('plain text'), 'plain text', 'leaves plain text untouched');
+};
+
+subtest 'sanitize_cell_value with ANSI codes' => sub {
+    is(sanitize_cell_value("\e[31mhello\e[0m"), "\e[31mhello\e[0m", 'preserves valid SGR codes');
+    is(sanitize_cell_value("a\x07b\tc"), 'a b c', 'converts other control chars to spaces');
+    is(sanitize_cell_value("\e[2Jclear"), ' clear', 'converts unsupported non-SGR escape sequence to space');
+};
+
+subtest 'format_cell with ANSI colors' => sub {
+    # Visible width of "\e[31mhi\e[0m" is 2 chars.
+    # When formatted to width 5 (text, left-aligned):
+    # Visible representation is 5 chars wide: "hi   "
+    # Padding spaces must be outside ANSI styling.
+    my $res = format_cell("\e[31mhi\e[0m", 5, 0);
+    is(strip_sgr($res), 'hi   ', 'visible text padded to column width');
+    is($res, "\e[31mhi\e[0m   ", 'color code preserved and padding is uncolored');
+
+    # Numeric right-aligned: "\e[32m42\e[0m" formatted to width 5
+    my $res_num = format_cell("\e[32m42\e[0m", 5, 1);
+    is(strip_sgr($res_num), '   42', 'numeric visible text right-aligned');
+    is($res_num, "   \e[32m42\e[0m", 'leading padding is uncolored');
+
+    # Truncation: "\e[31mtoolong\e[0m" formatted to width 5
+    # Visible chars = 4 + '>' = 5 chars
+    my $res_trunc = format_cell("\e[31mtoolong\e[0m", 5, 0);
+    is(strip_sgr($res_trunc), 'tool>', 'truncated visible string ends with >');
+    is($res_trunc, "\e[31mtool>\e[0m", 'truncation marker > inherits style and resets at end');
+};
+
+subtest 'compute_col_widths with ANSI colors' => sub {
+    my $header = ["\e[1mcolA\e[0m", 'colB'];
+    my @rows = (
+        ["\e[31mred\e[0m", "\e[32mgreenish\e[0m"],
+        ['short', 'tiny'],
+    );
+    my $widths = compute_col_widths(\@rows, $header, 2, undef);
+    # col 0: max(colA=4, red=3, short=5) = 5
+    # col 1: max(colB=4, greenish=8, tiny=4) = 8
+    is($widths->[0], 5, 'col 0 width calculated using visible characters');
+    is($widths->[1], 8, 'col 1 width calculated using visible characters');
+};
+
+subtest 'detect_numeric with ANSI colors' => sub {
+    ok(is_numeric_value("\e[32m123.45\e[0m"), 'colored float recognized as numeric');
+    ok(is_numeric_value("\e[31m-42\e[0m"), 'colored negative int recognized as numeric');
+    ok(!is_numeric_value("\e[33mabc\e[0m"), 'colored non-number recognized as non-numeric');
+};
+
+subtest 'render_clipped_row with ANSI colors and scrolling' => sub {
+    my $fields = ["\e[31mhello\e[0m", "\e[32mworld\e[0m"];
+    my $widths = [5, 5];
+    my $is_num = [0, 0];
+
+    # Full view at h_offset = 0, width = 11
+    # Col 0 (5) + space (1) + Col 1 (5) = 11
+    my $line = render_clipped_row($fields, $widths, $is_num, 0, 11, 0, undef, undef, "\t", undef);
+    is(strip_sgr($line), 'hello world', 'visible rendered row matches expected text');
+
+    # Horizontal scroll: offset 2 characters into col 0 ("llo world")
+    my $scrolled = render_clipped_row($fields, $widths, $is_num, 2, 9, 0, undef, undef, "\t", undef);
+    is(strip_sgr($scrolled), 'llo world', 'visible scrolled row matches expected characters');
+    like($scrolled, qr/^\e\[31mllo\e\[0m/, 'active color carried forward into scrolled slice');
+};
+
+subtest 'render_clipped_row with search match overriding cell colors' => sub {
+    my $fields = ["\e[31mhello\e[0m", 'world'];
+    my $widths = [5, 5];
+    my $is_num = [0, 0];
+    my $regex  = qr/hello/;
+
+    # Col 0 is active search match [0, 0]
+    my $line_active = render_clipped_row($fields, $widths, $is_num, 0, 11, 0, $regex, [0, 0], "\t", undef);
+    like($line_active, qr/\e\[42;30mhello\e\[0m/, 'active search match overrides cell color');
+    unlike($line_active, qr/\e\[31m/, 'internal cell color stripped on search match');
+
+    # Col 0 is non-active search match
+    my $line_match = render_clipped_row($fields, $widths, $is_num, 0, 11, 0, $regex, [1, 0], "\t", undef);
+    like($line_match, qr/\e\[32mhello\e\[0m/, 'non-active search match overrides cell color with green');
+    unlike($line_match, qr/\e\[31m/, 'internal cell color stripped on search match');
+};
+
+subtest 'find_row_matching_cols and search on visible text' => sub {
+    my $fields = ["\e[31mfoobar\e[0m", 'baz'];
+    my $cols = find_row_matching_cols($fields, 2, qr/foobar/, "\t");
+    is_deeply($cols, [0], 'matches against visible text without ANSI codes');
+};
+
+subtest 'render_clipped_header with ANSI colors' => sub {
+    my $header = ["\e[1;34mHeaderA\e[0m", 'HeaderB'];
+    my $widths = [10, 10];
+    my $is_num = [0, 0];
+
+    # Header fully visible
+    my $line = render_clipped_header($header, $widths, $is_num, 0, 21, undef);
+    is(strip_sgr($line), 'HeaderA    HeaderB   ', 'visible header matches');
+    like($line, qr/\e\[1;34mHeaderA\e\[0m/, 'header ANSI color preserved');
+
+    # Header partially scrolled horizontally (offset = 3)
+    # Header label should stay visible at left of visible span
+    my $scrolled = render_clipped_header($header, $widths, $is_num, 3, 18, undef);
+    like(strip_sgr($scrolled), qr/^HeaderA/, 'scrolled header keeps label visible at left');
+    like($scrolled, qr/\e\[1;34mHeaderA\e\[0m/, 'scrolled header keeps ANSI color');
+};
+
+subtest 'filter_indexed_rows with ANSI colors' => sub {
+    # Test filehandle with ANSI colored lines
+    my $content = "colA\tcolB\n\e[31mred_apple\e[0m\t10\n\e[32mgreen_pear\e[0m\t20\n";
+    open my $fh, '<', \$content or die $!;
+    my $header = ['colA', 'colB'];
+    my ($offsets_packed, $n_rows) = (pack('Q*', 10, 32), 2); # byte offsets of rows 1 and 2
+
+    my $packed_match = filter_indexed_rows($fh, pack('Q*', 10, 32), 2, qr/red_apple/, 0, "\t");
+    my @matched_indices = unpack('Q*', $packed_match);
+    is_deeply(\@matched_indices, [0], 'filters rows based on visible text with ANSI codes stripped');
+
+    my $packed_pear = filter_indexed_rows($fh, pack('Q*', 10, 32), 2, qr/green_pear/, 0, "\t");
+    my @pear_indices = unpack('Q*', $packed_pear);
+    is_deeply(\@pear_indices, [1], 'filters second row based on visible text');
+};
+
+# ---------------------------------------------------------------------------
+# Comment line handling (# prefix)
+# ---------------------------------------------------------------------------
+subtest 'is_comment_line' => sub {
+    ok(is_comment_line('# simple comment'), 'starts with #');
+    ok(is_comment_line("##fileformat=VCFv4.2\n"), 'starts with ##');
+    ok(is_comment_line("\e[31m# colored comment\e[0m"), 'starts with # after stripping ANSI');
+    ok(!is_comment_line('normal data'), 'does not start with #');
+    ok(!is_comment_line(' 123 # not comment'), 'leading space is not comment');
+    ok(!is_comment_line(undef), 'undef is not comment');
+};
+
+subtest 'parse_row_line on comment lines' => sub {
+    my $comment = "# col1\tcol2\tcol3";
+    my $fields = parse_row_line($comment, undef, 0, "\t");
+    is_deeply($fields, ["# col1\tcol2\tcol3"], 'comment line is not split on delimiter');
+};
+
+subtest 'index_stream with leading and interleaved comments' => sub {
+    my $tsv = <<"TSV";
+# leading comment 1
+# leading comment 2
+name\tage\tscore
+Alice\t30\t98.5
+# middle comment
+Bob\t25\t72.0
+TSV
+    open my $fh, '<', \$tsv or die $!;
+    my ($header, $offsets_packed, $n_rows, $n_cols, $sample_rows_ref) =
+        index_stream($fh, undef, 0, "\t", 100);
+
+    is_deeply($header, ['# leading comment 1', '', ''], 'line 1 is used as header even if starting with #');
+    is($n_rows, 5, '5 data/comment rows follow header line 1');
+
+    # When header_lines = 3 is specified:
+    open my $fh3, '<', \$tsv or die $!;
+    my ($h3, $off3, $nr3, $nc3, $s3) =
+        index_stream($fh3, undef, 0, "\t", 100, 3);
+    is(scalar(@$h3), 3, '3 header lines captured');
+    is_deeply($h3->[0], ['# leading comment 1', '', ''], 'header row 1');
+    is_deeply($h3->[1], ['# leading comment 2', '', ''], 'header row 2');
+    is_deeply($h3->[2], ['name', 'age', 'score'], 'header row 3');
+    is($nr3, 3, '3 remaining rows (Alice, middle comment, Bob)');
+    is(scalar(@$s3), 2, 'sample rows exclude comment lines (Alice and Bob)');
+    is_deeply($s3->[0], ['Alice', '30', '98.5'], 'sample row 0 is Alice');
+    is_deeply($s3->[1], ['Bob', '25', '72.0'], 'sample row 1 is Bob');
+};
+
+subtest 'render_clipped_comment' => sub {
+    my $comment = '# this is a test comment line';
+    # At h_offset = 0, width = 35
+    my $line0 = render_clipped_comment($comment, 0, 35, 0, undef, undef);
+    is($line0, '# this is a test comment line      ', 'pads comment to terminal width');
+
+    # At h_offset = 2, width = 10
+    my $line_scroll = render_clipped_comment($comment, 2, 10, 0, undef, undef);
+    is($line_scroll, 'this is a ', 'horizontally scrolled comment slice');
+
+    # Search match highlight
+    my $line_match = render_clipped_comment($comment, 0, 30, 0, qr/test/, [1, 0]);
+    like($line_match, qr/\e\[32m/, 'search match is highlighted in green');
+
+    # Active search match highlight
+    my $line_active = render_clipped_comment($comment, 0, 30, 0, qr/test/, [0, 0]);
+    like($line_active, qr/\e\[42;30m/, 'active search match is highlighted in black on green');
+};
+
+subtest 'filter_indexed_rows with comment lines' => sub {
+    my $tsv = <<"TSV";
+name\tage
+Alice\t30
+# metadata comment
+Bob\t25
+TSV
+    open my $fh, '<', \$tsv or die $!;
+    my ($header, $offsets_packed, $n_rows, $n_cols, $sample_rows_ref) =
+        index_stream($fh, undef, 0, "\t", 100);
+
+    my $packed_meta = filter_indexed_rows($fh, $offsets_packed, $n_rows, qr/metadata/, 0, "\t");
+    my @meta_matches = unpack('Q*', $packed_meta);
+    is_deeply(\@meta_matches, [1], 'row 1 (the comment) matches metadata filter');
+};
+
+# ---------------------------------------------------------------------------
+# Multi-line header and --no-header tests
+# ---------------------------------------------------------------------------
+subtest 'index_stream with --no-header (header_lines = 0)' => sub {
+    my $tsv = "Alice\t30\tNYC\nBob\t25\tLA\n";
+    open my $fh, '<', \$tsv or die $!;
+    my ($header, $offsets, $n_rows, $n_cols, $sample_rows, $phys_count, $line_nums) =
+        index_stream($fh, undef, 0, "\t", 100, 0);
+
+    is_deeply($header, [], 'header is empty arrayref when header_lines = 0');
+    is($n_rows, 2, 'both lines indexed as data rows');
+    is($n_cols, 3, '3 columns detected from sample rows');
+    is(get_row_line_num($line_nums, 0, 0), 1, 'first data row is physical line 1');
+    is(get_row_line_num($line_nums, 1, 0), 2, 'second data row is physical line 2');
+    is($phys_count, 2, 'total physical line count is 2');
+};
+
+subtest 'index_stream with multi-line header (header_lines = 2)' => sub {
+    my $tsv = "GroupA\tGroupB\nName\tScore\nAlice\t98.5\nBob\t72.0\n";
+    open my $fh, '<', \$tsv or die $!;
+    my ($headers, $offsets, $n_rows, $n_cols, $sample_rows, $phys_count, $line_nums) =
+        index_stream($fh, undef, 0, "\t", 100, 2);
+
+    is(scalar(@$headers), 2, 'headers contains 2 rows');
+    is_deeply($headers->[0], ['GroupA', 'GroupB'], 'header row 1');
+    is_deeply($headers->[1], ['Name', 'Score'], 'header row 2');
+    is($n_rows, 2, '2 data rows indexed');
+    is($n_cols, 2, '2 columns detected');
+    is(get_row_line_num($line_nums, 0, 2), 3, 'first data row is physical line 3');
+    is(get_row_line_num($line_nums, 1, 2), 4, 'second data row is physical line 4');
+    is($phys_count, 4, 'total physical lines is 4');
+};
+
+subtest 'index_stream with fewer lines than header_lines' => sub {
+    my $tsv = "OnlyLine\tVal\n";
+    open my $fh, '<', \$tsv or die $!;
+    my ($headers, $offsets, $n_rows, $n_cols, $sample_rows) =
+        index_stream($fh, undef, 0, "\t", 100, 3);
+
+    is(scalar(@$headers), 1, 'used available line as header');
+    is_deeply($headers->[0], ['OnlyLine', 'Val'], 'header matches line 1');
+    is($n_rows, 0, '0 data rows indexed without error');
+};
+
+subtest 'compute_col_widths and adjust_column_widths with multi-line header' => sub {
+    my $headers = [
+        ['Short', 'SuperLongHeaderTwo'],
+        ['VeryLongHeaderOne', 'Sub'],
+    ];
+    my $sample_rows = [
+        ['a', 'b'],
+    ];
+    my $col_widths = compute_col_widths($sample_rows, $headers, 2, 100);
+    cmp_ok($col_widths->[0], '>=', length('VeryLongHeaderOne'), 'col 0 width >= longest header 1');
+    cmp_ok($col_widths->[1], '>=', length('SuperLongHeaderTwo'), 'col 1 width >= longest header 2');
+
+    # Toggle to header widths with #
+    my @curr_widths = @$col_widths;
+    my @is_hidden = (0, 0);
+    my ($ok, $msg) = adjust_column_widths($col_widths, \@curr_widths, \@is_hidden, $headers, '', 2);
+    is($ok, 1, 'toggled to header width');
+    is($curr_widths[0], length('VeryLongHeaderOne'), 'col 0 shrunk to max header width');
+    is($curr_widths[1], length('SuperLongHeaderTwo'), 'col 1 shrunk to max header width');
+};
+
+subtest 'compute_col_widths and adjust_column_widths with no header' => sub {
+    my $headers = [];
+    my $sample_rows = [
+        ['apple', 'banana'],
+    ];
+    my $col_widths = compute_col_widths($sample_rows, $headers, 2, 100);
+    cmp_ok($col_widths->[0], '>=', 5, 'col 0 width >= length(apple)');
+    cmp_ok($col_widths->[1], '>=', 6, 'col 1 width >= length(banana)');
+
+    # Toggle to header width with #
+    my @curr_widths = @$col_widths;
+    my @is_hidden = (0, 0);
+    my ($ok, $msg) = adjust_column_widths($col_widths, \@curr_widths, \@is_hidden, $headers, '', 2);
+    is($ok, 1, 'toggled to header width with no headers');
+    is($curr_widths[0], 1, 'col 0 shrunk to column number width (1)');
+    is($curr_widths[1], 1, 'col 1 shrunk to column number width (1)');
 };
 
 done_testing();
