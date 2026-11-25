@@ -712,8 +712,8 @@ subtest 'cli options, csv modes, and compression' => sub {
 # Suite 11: Mouse Wheel Scrolling
 # ------------------------------------------------------------
 subtest 'mouse wheel scrolling' => sub {
-    # 1. Vertical scroll (wheel down and up)
-    launch(cmd => "$dless $fixtures/basic.tsv", height => 7);
+    # 1. Vertical scroll with --mouse (wheel down and up)
+    launch(cmd => "$dless --mouse $fixtures/basic.tsv", height => 7);
     my $before = capture();
     like($before, qr/Alice/, 'Alice visible initially');
     send_mouse("\e[<65;1;1M"); # wheel down
@@ -726,8 +726,8 @@ subtest 'mouse wheel scrolling' => sub {
     like($after_up, qr/Alice/, 'Alice visible again after wheel up');
     teardown();
 
-    # 2. Horizontal scroll (wheel left/right and Shift-wheel)
-    launch(cmd => "$dless $fixtures/wide.tsv", width => 80);
+    # 2. Horizontal scroll with -m (wheel left/right and Shift-wheel)
+    launch(cmd => "$dless -m $fixtures/wide.tsv", width => 80);
     like(capture(), qr/Col offset:\s*0/, 'initial horizontal offset 0');
     send_mouse("\e[<67;1;1M"); # wheel right
     like(capture(), qr/Col offset:\s*10/, 'offset 10 after wheel right');
@@ -767,11 +767,11 @@ subtest 'mouse wheel scrolling' => sub {
     send_keys('Escape'); # exit prompt
     teardown();
 
-    # 6. --no-mouse flag disables mouse tracking
-    launch(cmd => "$dless --no-mouse $fixtures/basic.tsv", height => 7);
-    send_mouse("\e[<65;1;1M"); # wheel down should be ignored when --no-mouse
-    my $no_mouse_screen = capture();
-    like($no_mouse_screen, qr/Alice/, 'Alice still visible when mouse is disabled');
+    # 6. Default mode (without --mouse) ignores SGR mouse events
+    launch(cmd => "$dless $fixtures/basic.tsv", height => 7);
+    send_mouse("\e[<65;1;1M"); # SGR wheel down should be ignored by default
+    my $default_screen = capture();
+    like($default_screen, qr/Alice/, 'Alice still visible when --mouse is not passed');
     teardown();
 };
 

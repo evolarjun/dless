@@ -1296,7 +1296,7 @@ subtest 'parse_cli_args pure function' => sub {
     is($opts0->{line_numbers}, 0, 'default line numbers is 0');
     is($opts0->{help}, 0, 'default help is 0');
     is($opts0->{version}, 0, 'default version is 0');
-    is($opts0->{mouse}, 1, 'default mouse is 1');
+    is($opts0->{mouse}, 0, 'default mouse is 0');
     is_deeply($opts0->{files}, [], 'default files list is empty');
 
     # Delimiter flag -d and --delimiter
@@ -1346,15 +1346,19 @@ subtest 'parse_cli_args pure function' => sub {
     is($err_ver, undef, '--version parsed without error');
     is($opts_ver->{version}, 1, '--version sets version to 1');
 
-    # Mouse flag --no-mouse
-    my ($opts_nm, $err_nm) = parse_cli_args('--no-mouse');
-    is($err_nm, undef, '--no-mouse parsed without error');
-    is($opts_nm->{mouse}, 0, '--no-mouse sets mouse to 0');
+    # Mouse flags -m and --mouse
+    my ($opts_m_short, $err_m_short) = parse_cli_args('-m');
+    is($err_m_short, undef, '-m parsed without error');
+    is($opts_m_short->{mouse}, 1, '-m sets mouse to 1');
 
-    # --mouse rejected as unknown option
     my ($opts_m, $err_m) = parse_cli_args('--mouse');
-    is($opts_m, undef, '--mouse rejected');
-    like($err_m, qr/Unknown option:\s*mouse/i, '--mouse returns unknown option');
+    is($err_m, undef, '--mouse parsed without error');
+    is($opts_m->{mouse}, 1, '--mouse sets mouse to 1');
+
+    # --no-mouse rejected as unknown option
+    my ($opts_nm, $err_nm) = parse_cli_args('--no-mouse');
+    is($opts_nm, undef, '--no-mouse rejected');
+    like($err_nm, qr/Unknown option:\s*no-mouse/i, '--no-mouse returns unknown option');
 
     # File arguments preserved
     my ($opts9, $err9) = parse_cli_args('-d', ':', 'foo.tsv', 'bar.tsv');
@@ -1589,12 +1593,12 @@ subtest 'parse_mouse_event' => sub {
 # ---------------------------------------------------------------------------
 subtest 'version and usage reporting' => sub {
     our $VERSION;
-    is($VERSION, '0.5', '$VERSION is 0.5');
-    is(format_version_message(), "dless 0.5\n", 'format_version_message returns expected string');
+    is($VERSION, '0.6', '$VERSION is 0.6');
+    is(format_version_message(), "dless 0.6\n", 'format_version_message returns expected string');
     like(format_usage_message(), qr/-v,\s*--version/, 'format_usage_message documents -v, --version');
     like(format_detailed_help(), qr/-v,\s*--version/, 'format_detailed_help documents -v, --version');
-    like(format_usage_message(), qr/--no-mouse/, 'format_usage_message documents --no-mouse');
-    like(format_detailed_help(), qr/--no-mouse/, 'format_detailed_help documents --no-mouse');
+    like(format_usage_message(), qr/-m,\s*--mouse/, 'format_usage_message documents -m, --mouse');
+    like(format_detailed_help(), qr/-m,\s*--mouse/, 'format_detailed_help documents -m, --mouse');
     like(format_usage_message(), qr/--header\s+LINES/, 'format_usage_message documents --header');
     like(format_usage_message(), qr/-n,\s*--no-header/, 'format_usage_message documents -n, --no-header');
     like(format_detailed_help(), qr/--header\s+LINES/, 'format_detailed_help documents --header');

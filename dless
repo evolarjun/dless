@@ -18,7 +18,7 @@ use POSIX qw(ttyname);
 use File::Temp qw(tempfile);
 
 # ------ Version & Constants ------------------------------
-our $VERSION = '0.5';
+our $VERSION = '0.6';
 
 use constant MAX_ANALYSIS_ROWS => 10_000;
 use constant H_SCROLL_STEP     => 10;
@@ -39,15 +39,15 @@ sub format_usage_message {
     return <<"END";
 Tab-delimited or CSV file viewer.
 
-Usage: dless [-d DELIM | -c] [--header LINES | -n] [-N] [-v] [--no-mouse] [FILE]
-       cat FILE | dless [-d DELIM | -c] [--header LINES | -n] [-N] [-v] [--no-mouse]
+Usage: dless [-d DELIM | -c] [--header LINES | -n] [-N] [-m] [-v] [FILE]
+       cat FILE | dless [-d DELIM | -c] [--header LINES | -n] [-N] [-m] [-v]
 Options:
   -d, --delimiter DELIM  Field delimiter (default: tab)
   -c, --csv              Parse RFC 4180 CSV (removes quotes and unescapes data)
       --header LINES     Number of header lines (default: 1)
   -n, --no-header        Do not display header (equivalent to --header 0)
   -N                     Show line numbers
-      --no-mouse         Disable mouse tracking
+  -m, --mouse            Enable mouse tracking (scroll wheel and Shift-wheel)
   -v, --version          Show version number
   -h, --help             Show detailed help and interactive commands
 
@@ -59,8 +59,8 @@ END
 
 sub format_detailed_help {
     return <<"END";
-Usage: dless [-d DELIM | -c] [--header LINES | -n] [-N] [-v] [--no-mouse] [FILE]
-       cat FILE | dless [-d DELIM | -c] [--header LINES | -n] [-N] [-v] [--no-mouse]
+Usage: dless [-d DELIM | -c] [--header LINES | -n] [-N] [-m] [-v] [FILE]
+       cat FILE | dless [-d DELIM | -c] [--header LINES | -n] [-N] [-m] [-v]
 
 A tab-delimited or CSV file viewer with fixed-width columns and horizontal
 scrolling. Supports automatic decompression of gzip and zstd files.
@@ -71,7 +71,7 @@ Options:
       --header LINES     Number of header lines (default: 1)
   -n, --no-header        Do not display header (equivalent to --header 0)
   -N                     Show line numbers
-      --no-mouse         Disable mouse tracking
+  -m, --mouse            Enable mouse tracking (scroll wheel and Shift-wheel)
   -v, --version          Show version number
   -h, --help             Show this detailed help message
 
@@ -180,18 +180,18 @@ sub compile_regex {
 #   delimiter    => string (default: "\t")
 #   csv          => 0 or 1
 #   line_numbers => 0 or 1
-#   mouse        => 0 or 1 (default: 1)
+#   mouse        => 0 or 1 (default: 0)
 #   help         => 0 or 1
 #   version      => 0 or 1
 #   files        => arrayref of remaining arguments
 # On error, returns (undef, $error_msg).
 sub parse_cli_args {
     my (@args) = @_;
-    my ($delim, $csv, $help, $numbers, $version, $no_mouse);
+    my ($delim, $csv, $help, $numbers, $version, $mouse);
     $numbers      = 0;
     $help         = 0;
     $version      = 0;
-    $no_mouse     = 0;
+    $mouse        = 0;
     my $header_lines = 1;
     my $header_err;
     my $warn = '';
@@ -205,7 +205,7 @@ sub parse_cli_args {
             'N|numbers!'    => \$numbers,
             'help|h'        => \$help,
             'v|version'     => \$version,
-            'no-mouse'      => \$no_mouse,
+            'm|mouse'       => \$mouse,
             'header=s'      => sub {
                 my ($opt_name, $val) = @_;
                 if ($val !~ /^\d+$/) {
@@ -239,7 +239,7 @@ sub parse_cli_args {
         csv          => $csv ? 1 : 0,
         line_numbers => $numbers ? 1 : 0,
         header_lines => $header_lines,
-        mouse        => $no_mouse ? 0 : 1,
+        mouse        => $mouse ? 1 : 0,
         help         => $help ? 1 : 0,
         version      => $version ? 1 : 0,
         files        => \@args,
@@ -1930,7 +1930,11 @@ sub _main {
         save_history_file($history_file, $search_history_ref, $filter_history_ref, 100) if defined $history_file;
         close $data_fh if defined $data_fh;
         ReadMode('restore');
-        print "\e[?1000l\e[?1006l" if $opt_mouse;
+        if ($opt_mouse) {
+            print "\e[?1000l\e[?1006l";
+        } else {
+            print "\e[?1007l";
+        }
         print "\e[?25h\e[?1049l";  # show cursor, restore screen
     };
 
@@ -1940,7 +1944,11 @@ sub _main {
     $SIG{WINCH} = sub { $winch_flag = 1 };
 
     print "\e[?1049h\e[?25l";  # alt screen, hide cursor
-    print "\e[?1000h\e[?1006h" if $opt_mouse;
+    if ($opt_mouse) {
+        print "\e[?1000h\e[?1006h";
+    } else {
+        print "\e[?1007h";  # alternate scroll mode (wheel -> Up/Down arrows)
+    }
     ReadMode('cbreak');
 
     # ------ Scroll, Search & Filter state ------------------------------
