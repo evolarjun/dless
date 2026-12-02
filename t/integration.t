@@ -871,4 +871,87 @@ subtest 'header cli options in tui' => sub {
     teardown();
 };
 
+# ------------------------------------------------------------
+# Suite 14: Jump to line (:<line>)
+# ------------------------------------------------------------
+subtest 'jump to line with :<line>' => sub {
+    # basic.tsv: line 1 header, lines 2..11 data (Alice..Jack)
+    # height=7 -> 1 header + 5 data rows + 1 status bar
+    launch(cmd => "$dless -N $fixtures/basic.tsv", width => 80, height => 7);
+
+    # Prompt display and Escape cancel
+    send_keys(':');
+    my $prompt_open = capture();
+    like($prompt_open, qr/^:/m, ': prompt opens on status bar');
+    send_keys('5');
+    my $prompt_typed = capture();
+    like($prompt_typed, qr/^:5/m, ':5 shown on status bar');
+    send_keys('Escape');
+    my $after_esc = capture();
+    like($after_esc, qr/Rows 2-6 of 11/, 'Escape cancels : prompt without scrolling');
+
+    # Empty submit cancels silently
+    send_keys(':', 'Enter');
+    my $after_empty = capture();
+    like($after_empty, qr/Rows 2-6 of 11/, 'empty : submit cancels without scrolling or error');
+
+    # Jump to physical line 7 (Frank)
+    send_keys(':', '7', 'Enter');
+    my $at_7 = capture();
+    my @lines_7 = split /\n/, $at_7;
+    like($lines_7[1], qr/^\s*7\s+Frank/, 'line 7 (Frank) placed at top of data area');
+    like($at_7, qr/Rows 7-11 of 11/, 'status bar reflects Rows 7-11 of 11');
+
+    # Jump to header line :1 clamps to first data row (line 2, Alice)
+    send_keys(':', '1', 'Enter');
+    my $at_1 = capture();
+    my @lines_1 = split /\n/, $at_1;
+    like($lines_1[1], qr/^\s*2\s+Alice/, ':1 clamps to first data row (line 2, Alice)');
+    like($at_1, qr/Rows 2-6 of 11/, 'status bar reflects Rows 2-6 of 11');
+
+    # Jump past EOF :999 clamps to last data row at top of data area (line 11, Jack)
+    send_keys(':', '9', '9', '9', 'Enter');
+    my $at_eof = capture();
+    my @lines_eof = split /\n/, $at_eof;
+    like($lines_eof[1], qr/^\s*11\s+Jack/, ':999 clamps to last data row (line 11, Jack) at top');
+    like($at_eof, qr/Rows 11-11 of 11/, 'status bar reflects Rows 11-11 of 11');
+
+    # Invalid inputs (:0 and :abc) show error and do not move
+    send_keys(':', '0', 'Enter');
+    my $err_0 = capture();
+    like($err_0, qr/Invalid line number: 0/, ':0 shows Invalid line number error');
+    my @lines_err0 = split /\n/, $err_0;
+    like($lines_err0[1], qr/^\s*11\s+Jack/, ':0 does not change scroll position');
+
+    send_keys(':', 'a', 'b', 'c', 'Enter');
+    my $err_abc = capture();
+    like($err_abc, qr/Invalid line number: abc/, ':abc shows Invalid line number error');
+
+    # Jump with active filter (&): filter rows ending in '1' (lines 2,4,6,8,9,11)
+    send_keys('&', '1$', 'Enter');
+    select(undef, undef, undef, 0.05);
+    # Filtered :7 jumps to last visible row <= 7 (line 6, Eve)
+    send_keys(':', '7', 'Enter');
+    my $filt_7 = capture();
+    my @lines_filt7 = split /\n/, $filt_7;
+    like($lines_filt7[1], qr/^\s*6\s+Eve/, 'filtered :7 jumps to last visible row <= 7 (line 6, Eve)');
+    teardown();
+
+    # Help overlay documents :<line> (in standard 24-row terminal)
+    launch(cmd => "$dless $fixtures/basic.tsv", width => 80, height => 24);
+    send_keys('h');
+    my $help = capture();
+    like($help, qr/:<line>\s+Jump to line/, 'help overlay documents :<line>');
+    send_keys(' ');
+    teardown();
+
+    # Multi-line CSV: quoted.csv line 4 spans lines 4-5, :5 lands on line 4 (Gadget)
+    launch(cmd => "$dless -c -N $fixtures/quoted.csv", width => 80, height => 7);
+    send_keys(':', '5', 'Enter');
+    my $csv_5 = capture();
+    my @lines_csv5 = split /\n/, $csv_5;
+    like($lines_csv5[1], qr/^\s*4\s+3\s+Gadget/, 'multi-line CSV :5 lands on containing record at line 4');
+    teardown();
+};
+
 done_testing();

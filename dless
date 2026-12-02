@@ -18,7 +18,7 @@ use POSIX qw(ttyname);
 use File::Temp qw(tempfile);
 
 # ------ Version & Constants ------------------------------
-our $VERSION = '0.6';
+our $VERSION = '0.7';
 
 use constant MAX_ANALYSIS_ROWS => 10_000;
 use constant H_SCROLL_STEP     => 10;
@@ -86,6 +86,7 @@ Navigation Commands:
   f, Ctrl-F, Space  Scroll down one screenful (page)
   g, Home           Jump to first row
   G, End            Jump to last row
+  :<line>           Jump to line number
   Mouse wheel       Scroll up/down 1 row
   Shift-mouse wheel Scroll left/right 1 character
 
@@ -538,6 +539,48 @@ sub max_vertical_offset {
 sub bottom_vertical_offset {
     my ($total_rows, $visible_rows) = @_;
     return max(0, $total_rows - $visible_rows);
+}
+
+# Parse a :<line> jump input and resolve it to a 0-based visible row index.
+# Targets 1-based physical file line numbers (matching -N and status bar).
+# Returns ($vis_idx, $error_msg):
+#   - Empty/whitespace input or zero visible rows: (undef, undef)
+#   - Invalid input (non-numeric or < 1): (undef, "Invalid line number: $trimmed")
+#   - Valid positive integer: ($vis_idx, undef), landing on the last visible row
+#     with physical line number <= target (or 0 if all visible rows are > target).
+sub resolve_goto_line {
+    my ($input, $total_data_rows, $filtered_indices_packed, $line_nums_packed, $header_lines) = @_;
+    $input //= '';
+    my $trimmed = $input;
+    $trimmed =~ s/^\s+|\s+$//g;
+    return (undef, undef) if $trimmed eq '';
+
+    if ($trimmed !~ /^\d+$/ || $trimmed == 0) {
+        return (undef, "Invalid line number: $trimmed");
+    }
+    my $target = int($trimmed);
+
+    my $total_vis = visible_row_count($total_data_rows, $filtered_indices_packed);
+    return (undef, undef) if $total_vis <= 0;
+
+    my $phys_at = sub {
+        my ($vi) = @_;
+        my $ri = visible_to_data_row($vi, $filtered_indices_packed);
+        return get_row_line_num($line_nums_packed, $ri, $header_lines);
+    };
+
+    return (0, undef) if $target < $phys_at->(0);
+
+    my ($lo, $hi) = (0, $total_vis - 1);
+    while ($lo < $hi) {
+        my $mid = int(($lo + $hi + 1) / 2);
+        if ($phys_at->($mid) <= $target) {
+            $lo = $mid;
+        } else {
+            $hi = $mid - 1;
+        }
+    }
+    return ($lo, undef);
 }
 
 # Compute transient status message when submitting a search or filter query.
@@ -1963,7 +2006,7 @@ sub _main {
     my $pending_line_num_toggle = 0;
     my $pending_dash            = 0;
 
-    my $prompt_mode  = undef;  # undef, '/' for search, '&' for filter, 'w ' for width
+    my $prompt_mode  = undef;  # undef, '/' for search, '&' for filter, 'w ' for width, ':' for goto line
     my $prompt_state = {
         buffer   => '',
         cursor   => 0,
@@ -2216,7 +2259,8 @@ sub _main {
             '|  f/C-f/<sp>    Scroll page  |  0             0-based cols |',
             '|  g / Home      First row    |  w             Adjust width |',
             '|  G / End       Last row     |  -N            Line numbers |',
-            '|  q             Quit         |  h / ?         Toggle help  |',
+            '|  :<line>       Jump to line |  h / ?         Toggle help  |',
+            '|  q             Quit         |                             |',
             '+-----------------------------+-----------------------------+',
             '|                  Press any key to dismiss                 |',
             '+-----------------------------------------------------------+',
@@ -2367,6 +2411,17 @@ sub _main {
                         $status_msg = $msg;
                     }
                     $h_offset = clamp($h_offset, 0, $max_h->());
+                } elsif ($mode eq ':') {
+                    $status_msg = undef;
+                    my ($target_vis, $err) = resolve_goto_line(
+                        $query, $n_rows, $filtered_indices_packed,
+                        $line_nums_packed, $n_header_lines
+                    );
+                    if (defined $err) {
+                        $status_msg = $err;
+                    } elsif (defined $target_vis) {
+                        $v_offset = clamp($target_vis, 0, $max_v->());
+                    }
                 }
                 $draw_screen->();
                 next;
@@ -2448,6 +2503,10 @@ sub _main {
             $prompt_mode         = 'w ';
             $prompt_state        = { buffer => '', cursor => 0, history => [], hist_idx => undef, draft => '' };
             $v_offset            = clamp($v_offset, 0, $max_v->());
+            $draw_screen->();
+        } elsif ($key eq ':') {
+            $prompt_mode  = ':';
+            $prompt_state = { buffer => '', cursor => 0, history => [], hist_idx => undef, draft => '' };
             $draw_screen->();
         } elsif ($key eq 'n') {
             $navigate_match->(1);
