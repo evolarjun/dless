@@ -1593,10 +1593,11 @@ subtest 'parse_mouse_event' => sub {
 # ---------------------------------------------------------------------------
 subtest 'version and usage reporting' => sub {
     our $VERSION;
-    is($VERSION, '0.6', '$VERSION is 0.6');
-    is(format_version_message(), "dless 0.6\n", 'format_version_message returns expected string');
+    is($VERSION, '0.7', '$VERSION is 0.7');
+    is(format_version_message(), "dless 0.7\n", 'format_version_message returns expected string');
     like(format_usage_message(), qr/-v,\s*--version/, 'format_usage_message documents -v, --version');
     like(format_detailed_help(), qr/-v,\s*--version/, 'format_detailed_help documents -v, --version');
+    like(format_detailed_help(), qr/:<line>\s+Jump to line/i, 'format_detailed_help documents :<line>');
     like(format_usage_message(), qr/-m,\s*--mouse/, 'format_usage_message documents -m, --mouse');
     like(format_detailed_help(), qr/-m,\s*--mouse/, 'format_detailed_help documents -m, --mouse');
     like(format_usage_message(), qr/--header\s+LINES/, 'format_usage_message documents --header');
@@ -1900,6 +1901,103 @@ subtest 'compute_col_widths and adjust_column_widths with no header' => sub {
     is($ok, 1, 'toggled to header width with no headers');
     is($curr_widths[0], 1, 'col 0 shrunk to column number width (1)');
     is($curr_widths[1], 1, 'col 1 shrunk to column number width (1)');
+};
+
+subtest 'resolve_goto_line' => sub {
+    # Standard 1-header file: 10 data rows, physical lines 2..11
+    my $line_nums = pack('Q*', 2 .. 11);
+
+    # Empty / whitespace input cancels silently
+    my ($vi, $err) = resolve_goto_line('', 10, undef, $line_nums, 1);
+    is($vi,  undef, 'empty input returns undef vis_idx');
+    is($err, undef, 'empty input returns undef error');
+
+    ($vi, $err) = resolve_goto_line('   ', 10, undef, $line_nums, 1);
+    is($vi,  undef, 'whitespace-only input returns undef vis_idx');
+    is($err, undef, 'whitespace-only input returns undef error');
+
+    # Invalid inputs: 0, negative, non-numeric, float
+    for my $bad ('0', '00', '-5', 'abc', '3.5', '10a') {
+        ($vi, $err) = resolve_goto_line($bad, 10, undef, $line_nums, 1);
+        is($vi, undef, "invalid input '$bad' returns undef vis_idx");
+        like($err, qr/^Invalid line number: \Q$bad\E$/, "invalid input '$bad' returns error message");
+    }
+
+    # Standard physical line jumps (header_lines = 1)
+    ($vi, $err) = resolve_goto_line('1', 10, undef, $line_nums, 1);
+    is($vi, 0, 'header line :1 clamps to first data row (vis 0)');
+    is($err, undef, 'no error for :1');
+
+    ($vi, $err) = resolve_goto_line('2', 10, undef, $line_nums, 1);
+    is($vi, 0, ':2 maps to vis 0 (physical line 2)');
+
+    ($vi, $err) = resolve_goto_line('  5  ', 10, undef, $line_nums, 1);
+    is($vi, 3, 'trimmed :5 maps to vis 3 (physical line 5)');
+
+    ($vi, $err) = resolve_goto_line('11', 10, undef, $line_nums, 1);
+    is($vi, 9, ':11 maps to last data row (vis 9)');
+
+    ($vi, $err) = resolve_goto_line('999', 10, undef, $line_nums, 1);
+    is($vi, 9, ':999 past EOF clamps to last data row (vis 9)');
+    is($err, undef, 'no error for :999');
+
+    # --no-header (header_lines = 0): physical lines 1..10
+    my $no_hdr_nums = pack('Q*', 1 .. 10);
+    ($vi, $err) = resolve_goto_line('1', 10, undef, $no_hdr_nums, 0);
+    is($vi, 0, '--no-header :1 maps to vis 0');
+    ($vi, $err) = resolve_goto_line('10', 10, undef, $no_hdr_nums, 0);
+    is($vi, 9, '--no-header :10 maps to vis 9');
+
+    # Multi-line header (header_lines = 3): data rows start at physical line 4
+    my $h3_nums = pack('Q*', 4 .. 8);
+    ($vi, $err) = resolve_goto_line('2', 5, undef, $h3_nums, 3);
+    is($vi, 0, 'header_lines=3 :2 clamps to vis 0 (line 4)');
+    ($vi, $err) = resolve_goto_line('4', 5, undef, $h3_nums, 3);
+    is($vi, 0, 'header_lines=3 :4 maps to vis 0');
+    ($vi, $err) = resolve_goto_line('6', 5, undef, $h3_nums, 3);
+    is($vi, 2, 'header_lines=3 :6 maps to vis 2');
+
+    # Multi-line CSV gaps: physical line starts [2, 4, 7]
+    my $csv_nums = pack('Q*', 2, 4, 7);
+    ($vi, $err) = resolve_goto_line('1', 3, undef, $csv_nums, 1);
+    is($vi, 0, 'csv :1 clamps to vis 0');
+    ($vi, $err) = resolve_goto_line('3', 3, undef, $csv_nums, 1);
+    is($vi, 0, 'csv :3 (inside row starting at line 2) maps to vis 0');
+    ($vi, $err) = resolve_goto_line('4', 3, undef, $csv_nums, 1);
+    is($vi, 1, 'csv :4 maps to vis 1');
+    ($vi, $err) = resolve_goto_line('6', 3, undef, $csv_nums, 1);
+    is($vi, 1, 'csv :6 (between 4 and 7) maps to vis 1');
+    ($vi, $err) = resolve_goto_line('7', 3, undef, $csv_nums, 1);
+    is($vi, 2, 'csv :7 maps to vis 2');
+    ($vi, $err) = resolve_goto_line('20', 3, undef, $csv_nums, 1);
+    is($vi, 2, 'csv :20 clamps to vis 2');
+
+    # Active filter: data rows [1, 4, 8] -> physical lines [3, 6, 10]
+    my $filtered = pack('Q*', 1, 4, 8);
+    ($vi, $err) = resolve_goto_line('1', 10, $filtered, $line_nums, 1);
+    is($vi, 0, 'filtered :1 clamps to first visible row (vis 0, line 3)');
+    ($vi, $err) = resolve_goto_line('2', 10, $filtered, $line_nums, 1);
+    is($vi, 0, 'filtered :2 clamps to vis 0 (line 3)');
+    ($vi, $err) = resolve_goto_line('3', 10, $filtered, $line_nums, 1);
+    is($vi, 0, 'filtered :3 maps to vis 0 (line 3)');
+    ($vi, $err) = resolve_goto_line('5', 10, $filtered, $line_nums, 1);
+    is($vi, 0, 'filtered :5 maps to last visible <= 5 (vis 0, line 3)');
+    ($vi, $err) = resolve_goto_line('6', 10, $filtered, $line_nums, 1);
+    is($vi, 1, 'filtered :6 maps to vis 1 (line 6)');
+    ($vi, $err) = resolve_goto_line('9', 10, $filtered, $line_nums, 1);
+    is($vi, 1, 'filtered :9 maps to last visible <= 9 (vis 1, line 6)');
+    ($vi, $err) = resolve_goto_line('10', 10, $filtered, $line_nums, 1);
+    is($vi, 2, 'filtered :10 maps to vis 2 (line 10)');
+    ($vi, $err) = resolve_goto_line('50', 10, $filtered, $line_nums, 1);
+    is($vi, 2, 'filtered :50 clamps to vis 2 (line 10)');
+
+    # Zero visible rows (empty filter or empty data)
+    ($vi, $err) = resolve_goto_line('5', 10, '', $line_nums, 1);
+    is($vi,  undef, 'empty filter returns undef vis_idx');
+    is($err, undef, 'empty filter returns undef error');
+    ($vi, $err) = resolve_goto_line('5', 0, undef, '', 1);
+    is($vi,  undef, '0 data rows returns undef vis_idx');
+    is($err, undef, '0 data rows returns undef error');
 };
 
 done_testing();
